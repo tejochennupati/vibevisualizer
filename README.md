@@ -1,109 +1,60 @@
-# 🎬 VibeVisualizer — AI Film Discovery Agent
+# 🎬 VibeVisualizer — Full-Stack AI Cinema Discovery Platform
 
-> **An AI-Powered Movie Search & Aesthetic Vibe Discovery Engine**
-
-**VibeVisualizer** is an intelligent film recommendation platform built with **Streamlit**, **Groq AI (Llama 3.3)**, and **The Movie Database (TMDb) API**. It offers a dual-mode discovery system: perform direct title lookups for instant TMDb recommendations, or describe abstract mood vibes to let AI map out curated movie selections.
+**VibeVisualizer v2.0** decouples the original Streamlit monolith into a production-grade **FastAPI + LangGraph** backend paired with a modular **Next.js (App Router) + Tailwind CSS** dark-cinema frontend.
 
 ---
 
-## ✨ Features
+## ✨ Architecture Overview
 
-### 1. Dual Search Architecture (Mode Switcher)
-Toggle seamlessly between two powerful search paths using the top menu:
-* **🎯 Path A: Search by Specific Movie Name**
-  * Direct lookup of any film using TMDb API.
-  * Displays the main movie card (High-resolution poster, release year, community rating, audio/subtitle tracks, and plot overview).
-  * Automatically fetches and displays direct similar movie recommendations powered by TMDb's recommendation engine.
-* **✨ Path B: Search by Vibe / Mood**
-  * Parses natural language queries (e.g., *"high energy hero revenge action"*, *"melancholic rainy night"*, *"90s nostalgic romance"*).
-  * Uses **Groq (Llama-3.3-70b-versatile)** to dynamically map mood prompts to relevant movie titles.
-  * Enriches AI results by pulling live metadata (posters, ratings, release years, official trailers) directly from TMDb.
-
-### 2. Interactive UI & Custom Controls
-* **Sidebar Controls:** Dynamic slider allowing users to customize the number of displayed recommendations (from 4 up to 20 films).
-* **Responsive Grid Display:** Clean, multi-column visual card layout optimized for posters and quick details.
-* **Robust Error Handling & Caching:** Uses Streamlit resource caching (`@st.cache_resource`) and custom HTTP session headers to maintain fast API connections.
-* **User Authentication & Favorites:** Authenticates users via Firebase Auth REST APIs and allows saving favorite movies to a realtime Firebase database.
+- **Frontend (`frontend/`):** Next.js 16 + React 19 + Tailwind CSS v4 with modular components:
+  - `Navbar` (top-left user profile auth gate, Favorites/History counters, Vibe Memory trigger)
+  - `HeroVibeStage` (modular `#hero-3d-canvas-slot`, dual Vibe vs. Specific Movie Name switcher, Language & Region filters, live LangGraph trace pills)
+  - `MoodPills` (one-click mood presets)
+  - `TargetHeroBanner` (target film showcase + embedded YouTube trailer)
+  - `MovieCard` & `MovieDetailModal` (TMDb metadata, Groq `vibe_reason`, trailers, deduplicated *More Movies Like This*)
+  - `VibeMemoryDrawer` (per-user Favorites, Search History, and Global Preferred Vibe synced to Firebase RTDB)
+  - `AuthGateModal` (Firebase Identity Toolkit v1 login/signup)
+- **Backend (`backend/`):** FastAPI + LangGraph `StateGraph`:
+  - `router` → `parallel_retrieve` (thread-safe FAISS `all-MiniLM-L6-v2` + batch-encoded TMDb `/now_playing` + TMDb direct recs) → `critic_edge` (checks `DISTANCE_THRESHOLD = 0.35` and filter coverage) → `web_fallback` (Google CSE + Groq title extraction + TMDb hydration) → `reasoning` (Groq `llama-3.3-70b-versatile` / `llama-3.1-8b-instant` with tool calling & background mutex FAISS persistence).
 
 ---
 
-## 🛠️ Tech Stack
+## 🚀 Running Locally
 
-* **Frontend & Web Framework:** [Streamlit](https://streamlit.io/)
-* **AI & LLM Provider:** [Groq API](https://groq.com/) (`llama-3.3-70b-versatile`)
-* **Metadata & Recommendation Engine:** [The Movie Database (TMDb) API](https://www.themoviedb.org/)
-* **Vector Indexing & ML:** FAISS (`faiss-cpu`), Sentence-Transformers (`all-MiniLM-L6-v2`)
-* **Authentication & Database:** Firebase Auth REST API & Realtime Database
-* **Environment & Security:** `python-dotenv` & Streamlit Secrets management
+### 1. Environment Configuration
+Copy `.env.example` to `.env` in the repository root and populate your API keys (`GROQ_API_KEY`, `TMDB_API_KEY`, `GOOGLE_SEARCH_API_KEY`, `GOOGLE_CSE_ID`, `FIREBASE_API_KEY`, `FIREBASE_DATABASE_URL`).
+
+### 2. Backend (FastAPI + LangGraph)
+```powershell
+uv venv backend\.venv --python 3.12
+uv pip install --python backend\.venv\Scripts\python.exe -r backend\requirements.txt
+backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --reload
+```
+
+### 3. Frontend (Next.js)
+```powershell
+cd frontend
+npm install
+$env:NEXT_PUBLIC_API_URL = "http://localhost:8000"
+npm run dev
+```
+Open `http://localhost:3000`.
 
 ---
 
-## 🚀 Installation & Local Setup
-
-### 1. Clone the Repository
+## 🐳 Docker Compose (Recommended for Linux Containers)
 ```bash
-git clone [https://github.com/your-username/vibe-visualizer.git](https://github.com/your-username/vibe-visualizer.git)
-cd vibe-visualizer
+docker compose up --build
 ```
-### 2. Set Up Virtual Environment
+- Frontend: `http://localhost:3000`
+- Backend API & Docs: `http://localhost:8000/docs`
 
-```bash
-python -m venv venv
+---
 
-# On Windows:
-venv\Scripts\activate
-
-# On macOS/Linux:
-source venv/bin/activate
-
-```
-### 3. Install Dependencies
-
-```bash
-pip install -r requirements.txt
-
-```
-### 4. Configure Environment Secrets
-
-Create a .streamlit/secrets.toml file (or a .env file) in the root directory and add your credentials:
-
-```bash
-
-GROQ_API_KEY = "your_groq_api_key"
-TMDB_API_KEY = "your_tmdb_api_key"
-FIREBASE_API_KEY = "your_firebase_api_key"
-FIREBASE_DATABASE_URL = "[https://your-firebase-database-default-rtdb.firebaseio.com](https://your-firebase-database-default-rtdb.firebaseio.com)"
-```
-### 🏃 Running the Application
-Launch the Streamlit app with:
-
-```bash
-
-streamlit run app.py
-```
-### 📁 Project Structure
-
-```bash
-
-vibe-visualizer/
-├── .streamlit/
-│   └── secrets.toml        # Streamlit secret keys (GROQ_API_KEY, TMDB_API_KEY)
-├── app.py                  # Core Streamlit application & logic
-├── movie_embeddings.index  # Cached FAISS binary vector index
-├── movie_metadata.json     # Metadata mapping store for indexed movies
-├── .env                    # Environment variable backup
-├── .gitignore              # Git exclusion rules for API key security
-├── requirements.txt        # Project dependencies
-└── README.md               # Project documentation
-
-```
-### 🗺️ Architectural Roadmap: Transitioning to Agentic AI
-To evolve VibeVisualizer from a single-domain retrieval pipeline into an Autonomous Multi-Agent System, the following upgrades are planned:
-
-[ ] Multi-Agent Orchestration (LangGraph / CrewAI): Transitioning to an Orchestrator-Worker pattern where dedicated agents handle distinct sub-tasks (Movie Agent, Music/Soundtrack Agent, Location/Vibe Agent) to build full experience itineraries.
-
-[ ] Autonomous Tool Calling: Replacing static fallback logic with dynamic LLM tool selection using custom function-calling schemas.
-
-[ ] Reflection & Self-Correction Loops: Adding a Critic Node that evaluates recommendation quality against user intent before rendering final outputs.
-
-[ ] Persistent Memory Graphs: Implementing short-term context tracking and long-term user taste profiles stored in a vector-backed memory layer.
+## ☁️ Production Deployment Guide
+- **Backend (Render / Google Cloud Run):**
+  - Build from `backend/Dockerfile` (`uvicorn app.main:app --host 0.0.0.0 --port 8000`).
+  - Mount persistent storage or bundle `movie_index.faiss` & `movie_metadata.json` and set `FAISS_INDEX_PATH` / `MOVIE_METADATA_PATH` + `CORS_ORIGINS` to your Vercel domain.
+- **Frontend (Vercel):**
+  - Set Root Directory to `frontend`.
+  - Set Environment Variable `NEXT_PUBLIC_API_URL` to your deployed FastAPI URL.

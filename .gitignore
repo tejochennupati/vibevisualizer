@@ -1,12 +1,18 @@
 # Environment & Secrets (NEVER upload these!)
 .env
+.env*.local
+frontend/.env.local
 .streamlit/secrets.toml
 user_vibe_memory.json
 
-# Virtual Environment & Python Caches
+# Virtual Environments, Node & Python Caches
 venv/
+.venv/
+backend/.venv/
 __pycache__/
 *.pyc
+frontend/node_modules/
+frontend/.next/
 
 # Local Vector DB Files (Keep repo light)
 movie_index.faiss

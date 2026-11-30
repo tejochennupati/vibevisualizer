@@ -1,0 +1,51 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --bg-dark: #090a0f;
+  --bg-card: #131520;
+  --bg-glass: rgba(20, 23, 36, 0.72);
+  --border-glass: rgba(255, 255, 255, 0.09);
+  --accent-primary: #6366f1;
+  --accent-glow: #8b5cf6;
+  --accent-amber: #f59e0b;
+  --text-main: #f8fafc;
+  --text-muted: #94a3b8;
+}
+
+html,
+body {
+  background: radial-gradient(circle at 50% 0%, #1a1536 0%, var(--bg-dark) 55%);
+  background-color: var(--bg-dark);
+  color: var(--text-main);
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+#hero-3d-canvas-slot {
+  background:
+    radial-gradient(circle at 20% 30%, rgba(99, 102, 241, 0.18), transparent 45%),
+    radial-gradient(circle at 80% 70%, rgba(192, 132, 252, 0.15), transparent 45%);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #090a0f;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(99, 102, 241, 0.55);
+}
