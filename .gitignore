@@ -5,10 +5,11 @@ frontend/.env.local
 .streamlit/secrets.toml
 user_vibe_memory.json
 
-# Virtual Environments, Node & Python Caches
+# Virtual Environments, Node, Local Data & Python Caches
 venv/
 .venv/
 backend/.venv/
+backend/data/
 __pycache__/
 *.pyc
 frontend/node_modules/

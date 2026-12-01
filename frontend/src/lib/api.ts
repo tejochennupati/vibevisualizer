@@ -4,6 +4,7 @@ import type {
   DiscoverResponse,
   MovieDetailResponse,
   MovieItem,
+  SearchMode,
   UserMemory,
 } from "../types/cinema";
 
@@ -96,6 +97,31 @@ export async function fetchUserMemory(user: AuthUser): Promise<UserMemory> {
   return res.json();
 }
 
+export async function saveUserFavorite(
+  user: AuthUser,
+  movie: MovieItem
+): Promise<UserMemory> {
+  const res = await fetch(`${API_BASE}/api/user/favorites`, {
+    method: "POST",
+    headers: authHeaders(user),
+    body: JSON.stringify({ movie }),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
+export async function removeUserFavorite(
+  user: AuthUser,
+  movieId: number
+): Promise<UserMemory> {
+  const res = await fetch(`${API_BASE}/api/user/favorites/${movieId}`, {
+    method: "DELETE",
+    headers: authHeaders(user),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
 export async function toggleUserFavorite(
   user: AuthUser,
   movie: MovieItem
@@ -120,12 +146,13 @@ export async function clearUserFavorites(user: AuthUser): Promise<UserMemory> {
 
 export async function addUserHistory(
   user: AuthUser,
-  query: string
+  query: string,
+  mode: SearchMode = "vibe"
 ): Promise<UserMemory> {
   const res = await fetch(`${API_BASE}/api/user/history`, {
     method: "POST",
     headers: authHeaders(user),
-    body: JSON.stringify({ query }),
+    body: JSON.stringify({ query, mode }),
   });
   if (!res.ok) throw new Error(await parseError(res));
   return res.json();
@@ -164,4 +191,3 @@ export async function updateUserPreference(
   if (!res.ok) throw new Error(await parseError(res));
   return res.json();
 }
-

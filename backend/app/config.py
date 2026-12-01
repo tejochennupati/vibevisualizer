@@ -89,9 +89,12 @@ class Settings:
     cors_origins: list[str] = field(
         default_factory=lambda: [
             origin.strip()
-            for origin in os.getenv(
-                "CORS_ORIGINS",
-                "http://localhost:3000,http://127.0.0.1:3000",
+            for origin in (
+                os.getenv("ALLOWED_ORIGINS")
+                or os.getenv(
+                    "CORS_ORIGINS",
+                    "http://localhost:3000,http://127.0.0.1:3000,https://yourdomain.com,https://www.yourdomain.com",
+                )
             ).split(",")
             if origin.strip()
         ]

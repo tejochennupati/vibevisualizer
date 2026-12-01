@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: vibevisualizer-api
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: standard
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PORT
+        value: "8000"
+      - key: ALLOWED_ORIGINS
+        value: "http://localhost:3000,https://yourdomain.com,https://www.yourdomain.com"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: TMDB_API_KEY
+        sync: false
+      - key: GOOGLE_SEARCH_API_KEY
+        sync: false
+      - key: GOOGLE_CSE_ID
+        sync: false
+      - key: FIREBASE_API_KEY
+        sync: false
+      - key: FIREBASE_DATABASE_URL
+        sync: false
+

@@ -1,9 +1,10 @@
 "use client";
 
-import { ExternalLink, Heart, Star } from "lucide-react";
+import { ExternalLink, Heart, Play, Star } from "lucide-react";
 import {
   getYouTubeEmbedUrl,
   getYouTubeSearchFallbackUrl,
+  getYouTubeWatchUrl,
 } from "../lib/youtube";
 import type { MovieItem } from "../types/cinema";
 import { PosterImage } from "./PosterImage";
@@ -11,6 +12,8 @@ import { PosterImage } from "./PosterImage";
 interface TargetHeroBannerProps {
   movie: MovieItem;
   trailerUrl: string | null;
+  embedUrl?: string | null;
+  videoId?: string | null;
   isSaved: boolean;
   onToggleSave: (movie: MovieItem) => void;
 }
@@ -18,11 +21,15 @@ interface TargetHeroBannerProps {
 export function TargetHeroBanner({
   movie,
   trailerUrl,
+  embedUrl: explicitEmbedUrl,
+  videoId,
   isSaved,
   onToggleSave,
 }: TargetHeroBannerProps) {
-  const embedUrl = getYouTubeEmbedUrl(trailerUrl);
-  const fallbackUrl = getYouTubeSearchFallbackUrl(movie.title, movie.year);
+  const embedUrl = getYouTubeEmbedUrl(trailerUrl, explicitEmbedUrl, videoId, false);
+  const watchUrl =
+    getYouTubeWatchUrl(trailerUrl, videoId) ||
+    getYouTubeSearchFallbackUrl(movie.title, movie.year);
 
   return (
     <section className="mb-8 rounded-2xl border border-indigo-400/25 bg-[#131520]/90 p-5 shadow-2xl sm:p-7">
@@ -80,9 +87,21 @@ export function TargetHeroBanner({
           </p>
 
           <div className="mt-1">
-            <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-slate-400">
-              🍿 Official Trailer
-            </h3>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                🍿 Official Trailer
+              </h3>
+              <a
+                href={watchUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs font-semibold text-indigo-300 transition hover:border-[#6366f1] hover:text-white"
+              >
+                <Play className="h-3 w-3" />
+                Watch on YouTube
+                <ExternalLink className="h-3 w-3" />
+              </a>
+            </div>
             {embedUrl ? (
               <div className="aspect-video w-full max-w-xl overflow-hidden rounded-xl border border-white/10 bg-black">
                 <iframe
@@ -95,12 +114,12 @@ export function TargetHeroBanner({
               </div>
             ) : (
               <a
-                href={fallbackUrl}
+                href={watchUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-2 rounded-xl border border-white/10 bg-white/5 px-4 py-2 text-xs font-semibold text-indigo-300 transition hover:border-[#6366f1] hover:text-white"
               >
-                Watch Trailer on YouTube
+                Watch on YouTube
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
             )}
@@ -110,4 +129,3 @@ export function TargetHeroBanner({
     </section>
   );
 }
-

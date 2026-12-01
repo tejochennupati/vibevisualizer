@@ -1,14 +1,21 @@
 """Firebase Identity Toolkit v1 Auth & per-user Realtime Database service."""
 
+import json
+import logging
+import os
 import re
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import HTTPException, status
 
-from .config import Settings
+from .config import BACKEND_DIR, Settings
 
+logger = logging.getLogger(__name__)
 _UID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
+_FALLBACK_USERS_DIR = BACKEND_DIR / "data" / "users"
 
 _AUTH_ERROR_MAP: dict[str, str] = {
     "EMAIL_EXISTS": "This email is already registered. Please log in instead.",
@@ -22,11 +29,46 @@ _AUTH_ERROR_MAP: dict[str, str] = {
 }
 
 
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _friendly_firebase_error(raw_code: str, default: str) -> str:
     for code, message in _AUTH_ERROR_MAP.items():
         if code in raw_code:
             return message
     return default
+
+
+def _normalize_history_list(raw_hist: Any) -> list[dict[str, str]]:
+    if isinstance(raw_hist, dict):
+        raw_hist = list(raw_hist.values())
+    if not isinstance(raw_hist, list):
+        return []
+    normalized: list[dict[str, str]] = []
+    for entry in raw_hist:
+        if isinstance(entry, str) and entry.strip():
+            normalized.append({"query": entry.strip(), "mode": "vibe", "timestamp": ""})
+        elif isinstance(entry, dict) and entry.get("query"):
+            mode = "title" if entry.get("mode") == "title" else "vibe"
+            normalized.append(
+                {
+                    "query": str(entry["query"]).strip(),
+                    "mode": mode,
+                    "timestamp": str(entry.get("timestamp") or ""),
+                }
+            )
+    return normalized[:15]
+
+
+def _normalize_favorites_map(raw_favs: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if isinstance(raw_favs, dict):
+        items = [m for m in raw_favs.values() if isinstance(m, dict) and m.get("id")]
+    elif isinstance(raw_favs, list):
+        items = [m for m in raw_favs if isinstance(m, dict) and m.get("id")]
+    items.sort(key=lambda m: str(m.get("savedAt") or ""), reverse=True)
+    return items
 
 
 class FirebaseService:
@@ -44,14 +86,6 @@ class FirebaseService:
             )
         return self._settings.firebase_api_key
 
-    def _require_db_url(self) -> str:
-        if not self._settings.firebase_database_url:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="FIREBASE_DATABASE_URL is not configured on the backend.",
-            )
-        return self._settings.firebase_database_url
-
     @staticmethod
     def validate_uid(local_id: str) -> str:
         if not local_id or not _UID_PATTERN.match(local_id):
@@ -60,6 +94,64 @@ class FirebaseService:
                 detail="Invalid Firebase user identifier.",
             )
         return local_id
+
+    def _rtdb_user_url(self, local_id: str, id_token: str, subpath: str = "") -> str:
+        db_url = self._settings.firebase_database_url
+        if not db_url:
+            return ""
+        suffix = f"/{subpath.lstrip('/')}" if subpath else ""
+        return f"{db_url}/users/{local_id}{suffix}.json?auth={id_token}"
+
+    @staticmethod
+    def _local_user_path(local_id: str) -> Path:
+        _FALLBACK_USERS_DIR.mkdir(parents=True, exist_ok=True)
+        return _FALLBACK_USERS_DIR / f"{local_id}.json"
+
+    def _read_local_user(self, local_id: str) -> dict[str, Any]:
+        p = self._local_user_path(local_id)
+        if not p.exists():
+            return {}
+        try:
+            with p.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_local_user(self, local_id: str, data: dict[str, Any]) -> None:
+        p = self._local_user_path(local_id)
+        tmp = f"{p}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, p)
+
+    async def _ensure_profile(
+        self, local_id: str, id_token: str, email: str
+    ) -> None:
+        """Create /users/{localId}/profile in Firebase RTDB (or local UID fallback if RTDB 404)."""
+        profile_payload = {
+            "email": email,
+            "createdAt": _utc_iso(),
+            "vibePreference": "All Vibes",
+        }
+        profile_url = self._rtdb_user_url(local_id, id_token, "profile")
+        if profile_url:
+            try:
+                res = await self._client.get(profile_url, timeout=5.0)
+                if res.status_code == 200:
+                    existing = res.json()
+                    if not isinstance(existing, dict) or not existing.get("email"):
+                        await self._client.put(profile_url, json=profile_payload, timeout=5.0)
+                    return
+                if res.status_code == 404:
+                    logger.warning("Firebase RTDB returned 404; using UID-scoped local persistence.")
+            except Exception:
+                pass
+
+        local_data = self._read_local_user(local_id)
+        if not isinstance(local_data.get("profile"), dict):
+            local_data["profile"] = profile_payload
+            self._write_local_user(local_id, local_data)
 
     async def login(self, email: str, password: str) -> dict[str, Any]:
         """Authenticate an existing user via Firebase signInWithPassword."""
@@ -85,6 +177,7 @@ class FirebaseService:
                 detail=_friendly_firebase_error(raw_msg, f"Login error: {raw_msg}"),
             )
 
+        await self._ensure_profile(data["localId"], data["idToken"], data["email"])
         return {
             "email": data["email"],
             "localId": data["localId"],
@@ -94,7 +187,7 @@ class FirebaseService:
         }
 
     async def signup(self, email: str, password: str) -> dict[str, Any]:
-        """Create a new user via Firebase signUp and return session credentials."""
+        """Create a new user via Firebase signUp and initialize user profile."""
         api_key = self._require_auth_key()
         url = f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={api_key}"
         try:
@@ -117,6 +210,7 @@ class FirebaseService:
                 detail=_friendly_firebase_error(raw_msg, f"Sign up error: {raw_msg}"),
             )
 
+        await self._ensure_profile(data["localId"], data["idToken"], data["email"])
         return {
             "email": data["email"],
             "localId": data["localId"],
@@ -157,44 +251,41 @@ class FirebaseService:
             ) from exc
         return uid
 
-    def _rtdb_user_url(self, local_id: str, id_token: str, subpath: str = "") -> str:
-        db_url = self._require_db_url()
-        suffix = f"/{subpath.lstrip('/')}" if subpath else ""
-        return f"{db_url}/users/{local_id}{suffix}.json?auth={id_token}"
+    async def _read_raw_user_doc(self, uid: str, id_token: str) -> dict[str, Any]:
+        rtdb_url = self._rtdb_user_url(uid, id_token)
+        if rtdb_url:
+            try:
+                res = await self._client.get(rtdb_url, timeout=6.0)
+                if res.status_code in (401, 403):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Firebase RTDB permission denied for this session.",
+                    )
+                if res.status_code == 200:
+                    data = res.json()
+                    return data if isinstance(data, dict) else {}
+            except HTTPException:
+                raise
+            except Exception:
+                pass
+        return self._read_local_user(uid)
 
     async def get_user_memory(self, local_id: str, id_token: str) -> dict[str, Any]:
-        """Read per-user favorites, search history, and preferred vibe from Firebase RTDB."""
+        """Read /users/{localId}/{profile, favorites, history} from RTDB or UID fallback."""
         uid = await self.verify_user_token(local_id, id_token)
-        try:
-            res = await self._client.get(self._rtdb_user_url(uid, id_token), timeout=6.0)
-            if res.status_code in (401, 403):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Firebase RTDB permission denied for this session.",
-                )
-            data = res.json() if res.status_code == 200 else None
-        except HTTPException:
-            raise
-        except Exception:
-            data = None
-
+        data = await self._read_raw_user_doc(uid, id_token)
         if not isinstance(data, dict):
             return {"favorites": [], "history": [], "vibe_preference": "All Vibes"}
 
-        raw_favs = data.get("favorites") or []
-        if isinstance(raw_favs, dict):
-            raw_favs = list(raw_favs.values())
-        favorites = [m for m in raw_favs if isinstance(m, dict) and m.get("id")]
-
-        raw_hist = data.get("history") or []
-        if isinstance(raw_hist, dict):
-            raw_hist = list(raw_hist.values())
-        history = [str(q) for q in raw_hist if q][:12]
-
-        vibe_pref = str(data.get("vibe_preference") or "All Vibes")
+        profile = data.get("profile") if isinstance(data.get("profile"), dict) else {}
+        vibe_pref = str(
+            profile.get("vibePreference")
+            or data.get("vibe_preference")
+            or "All Vibes"
+        )
         return {
-            "favorites": favorites,
-            "history": history,
+            "favorites": _normalize_favorites_map(data.get("favorites")),
+            "history": _normalize_history_list(data.get("history")),
             "vibe_preference": vibe_pref,
         }
 
@@ -202,48 +293,126 @@ class FirebaseService:
         self, local_id: str, id_token: str, subpath: str, payload: Any
     ) -> None:
         url = self._rtdb_user_url(local_id, id_token, subpath)
-        res = await self._client.put(url, json=payload, timeout=6.0)
-        if res.status_code in (401, 403):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Firebase RTDB write unauthorized. Please log in again.",
-            )
-        if res.status_code >= 400:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Failed to persist user data to Firebase RTDB.",
-            )
+        if url:
+            res = await self._client.put(url, json=payload, timeout=6.0)
+            if res.status_code in (401, 403):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Firebase RTDB write unauthorized. Please log in again.",
+                )
+            if res.status_code == 200:
+                return
+            if res.status_code != 404 and res.status_code >= 400:
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Failed to persist user data to Firebase RTDB.",
+                )
+
+        # Fallback when RTDB instance is not yet provisioned (404)
+        user_doc = self._read_local_user(local_id)
+        parts = [p for p in subpath.split("/") if p]
+        cursor = user_doc
+        for part in parts[:-1]:
+            if not isinstance(cursor.get(part), dict):
+                cursor[part] = {}
+            cursor = cursor[part]
+        cursor[parts[-1]] = payload
+        self._write_local_user(local_id, user_doc)
+
+    async def _delete_subpath(
+        self, local_id: str, id_token: str, subpath: str
+    ) -> None:
+        url = self._rtdb_user_url(local_id, id_token, subpath)
+        if url:
+            res = await self._client.delete(url, timeout=6.0)
+            if res.status_code in (401, 403):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Firebase RTDB delete unauthorized. Please log in again.",
+                )
+            if res.status_code == 200:
+                return
+
+        user_doc = self._read_local_user(local_id)
+        parts = [p for p in subpath.split("/") if p]
+        cursor: Any = user_doc
+        for part in parts[:-1]:
+            if not isinstance(cursor, dict) or part not in cursor:
+                return
+            cursor = cursor[part]
+        if isinstance(cursor, dict):
+            cursor.pop(parts[-1], None)
+            self._write_local_user(local_id, user_doc)
+
+    async def save_favorite(
+        self, local_id: str, id_token: str, movie: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Persist a movie under /users/{localId}/favorites/{movieId}."""
+        uid = await self.verify_user_token(local_id, id_token)
+        movie_id = int(movie["id"])
+        record = {
+            "id": movie_id,
+            "title": movie.get("title", ""),
+            "year": movie.get("year", "N/A"),
+            "rating": float(movie.get("rating") or 0.0),
+            "poster": movie.get("poster", ""),
+            "genres": movie.get("genres", ""),
+            "overview": movie.get("overview", ""),
+            "audio": movie.get("audio", "Unknown"),
+            "subtitles": movie.get("subtitles", "English, Multi-Sub"),
+            "orig_lang": movie.get("orig_lang", ""),
+            "popularity": float(movie.get("popularity") or 0.0),
+            "vibe_reason": movie.get("vibe_reason", ""),
+            "savedAt": _utc_iso(),
+        }
+        await self._write_subpath(uid, id_token, f"favorites/{movie_id}", record)
+        return await self.get_user_memory(uid, id_token)
+
+    async def remove_favorite(
+        self, local_id: str, id_token: str, movie_id: int
+    ) -> dict[str, Any]:
+        """Delete a single movie from /users/{localId}/favorites/{movieId}."""
+        uid = await self.verify_user_token(local_id, id_token)
+        await self._delete_subpath(uid, id_token, f"favorites/{int(movie_id)}")
+        return await self.get_user_memory(uid, id_token)
 
     async def toggle_favorite(
         self, local_id: str, id_token: str, movie: dict[str, Any]
     ) -> dict[str, Any]:
-        """Add or remove a favorite movie for the authenticated user."""
+        """Add or remove a favorite movie under /users/{localId}/favorites/{movieId}."""
         memory = await self.get_user_memory(local_id, id_token)
-        favs = memory["favorites"]
-        movie_id = movie.get("id")
-        if any(m.get("id") == movie_id for m in favs):
-            updated = [m for m in favs if m.get("id") != movie_id]
-        else:
-            updated = [movie, *favs]
-        await self._write_subpath(local_id, id_token, "favorites", updated)
-        memory["favorites"] = updated
-        return memory
+        movie_id = int(movie["id"])
+        if any(int(m.get("id", -1)) == movie_id for m in memory["favorites"]):
+            return await self.remove_favorite(local_id, id_token, movie_id)
+        return await self.save_favorite(local_id, id_token, movie)
 
     async def clear_favorites(self, local_id: str, id_token: str) -> dict[str, Any]:
-        memory = await self.get_user_memory(local_id, id_token)
-        await self._write_subpath(local_id, id_token, "favorites", [])
-        memory["favorites"] = []
-        return memory
+        uid = await self.verify_user_token(local_id, id_token)
+        await self._delete_subpath(uid, id_token, "favorites")
+        return await self.get_user_memory(uid, id_token)
 
-    async def add_history(self, local_id: str, id_token: str, query: str) -> dict[str, Any]:
-        """Prepend unique search query to per-user history (capped at 12)."""
+    async def add_history(
+        self, local_id: str, id_token: str, query: str, mode: str = "vibe"
+    ) -> dict[str, Any]:
+        """Prepend unique search query with timestamp (last 15) under /users/{localId}/history."""
         q_clean = query.strip()
         memory = await self.get_user_memory(local_id, id_token)
         if not q_clean:
             return memory
-        history = [q for q in memory["history"] if q.lower() != q_clean.lower()]
-        history.insert(0, q_clean)
-        history = history[:12]
+        history = [
+            item
+            for item in memory["history"]
+            if item["query"].lower() != q_clean.lower()
+        ]
+        history.insert(
+            0,
+            {
+                "query": q_clean,
+                "mode": "title" if mode == "title" else "vibe",
+                "timestamp": _utc_iso(),
+            },
+        )
+        history = history[:15]
         await self._write_subpath(local_id, id_token, "history", history)
         memory["history"] = history
         return memory
@@ -269,7 +438,8 @@ class FirebaseService:
         self, local_id: str, id_token: str, vibe_preference: str
     ) -> dict[str, Any]:
         memory = await self.get_user_memory(local_id, id_token)
-        await self._write_subpath(local_id, id_token, "vibe_preference", vibe_preference)
+        await self._write_subpath(
+            local_id, id_token, "profile/vibePreference", vibe_preference
+        )
         memory["vibe_preference"] = vibe_preference
         return memory
-

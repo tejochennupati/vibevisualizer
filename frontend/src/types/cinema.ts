@@ -14,6 +14,7 @@ export interface MovieItem {
   popularity: number;
   vibe_reason?: string;
   match_score?: number | null;
+  savedAt?: string | null;
 }
 
 export interface DiscoverRequest {
@@ -30,6 +31,8 @@ export interface DiscoverResponse {
   query: string;
   target_movie: MovieItem | null;
   target_trailer_url: string | null;
+  target_embed_url: string | null;
+  target_video_id: string | null;
   recommendations: MovieItem[];
   fallback_triggered: boolean;
   best_distance: number;
@@ -39,6 +42,8 @@ export interface DiscoverResponse {
 export interface MovieDetailResponse {
   movie: MovieItem;
   trailer_url: string | null;
+  youtube_embed_url: string | null;
+  video_id: string | null;
   similar_movies: MovieItem[];
 }
 
@@ -50,9 +55,15 @@ export interface AuthUser {
   expiresIn?: string;
 }
 
+export interface HistoryItem {
+  query: string;
+  mode: SearchMode;
+  timestamp: string;
+}
+
 export interface UserMemory {
   favorites: MovieItem[];
-  history: string[];
+  history: HistoryItem[];
   vibe_preference: string;
 }
 
@@ -85,4 +96,3 @@ export const VIBE_PREFERENCE_OPTIONS = [
   "Action & Thriller",
   "Feel Good / Cozy",
 ] as const;
-

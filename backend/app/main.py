@@ -1,9 +1,11 @@
 """FastAPI entrypoint exposing VibeVisualizer discovery, auth, and user memory APIs."""
 
+import asyncio
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
+from cachetools import TTLCache
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from groq import AsyncGroq
@@ -29,8 +31,8 @@ from .tmdb_service import TMDBService
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Initialize singletons once at startup (FAISS, MiniLM, HTTP pool, LangGraph)."""
-    limits = httpx.Limits(max_connections=100, max_keepalive_connections=30)
+    """Initialize high-concurrency singletons once at startup."""
+    limits = httpx.Limits(max_connections=200, max_keepalive_connections=50)
     headers = {
         "User-Agent": "VibeVisualizer/2.0",
         "Accept": "application/json",
@@ -54,6 +56,10 @@ async def lifespan(app: FastAPI):
     app.state.vector_store = vector_store
     app.state.firebase_service = firebase_service
     app.state.discover_graph = discover_graph
+    # Endpoint-level TTL caches for 1K–10K+ concurrency protection
+    app.state.discover_cache = TTLCache(maxsize=2048, ttl=900)  # 15 min
+    app.state.detail_cache = TTLCache(maxsize=2048, ttl=86400)  # 24 hr
+    app.state.trending_cache = TTLCache(maxsize=32, ttl=3600)  # 1 hr
 
     try:
         yield
@@ -63,7 +69,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="VibeVisualizer API",
-    version="2.0.0",
+    version="2.1.0",
     description="High-concurrency FastAPI + LangGraph AI Cinema Discovery Backend",
     lifespan=lifespan,
 )
@@ -102,6 +108,7 @@ async def health_check():
     return {
         "status": "ok",
         "vector_engine_ready": vs.is_vector_ready,
+        "faiss_active": vs.is_faiss_active,
         "vector_degraded_reason": vs.unavailable_reason,
         "indexed_unique_movies": len(vs.known_ids),
         "tmdb_configured": bool(settings.tmdb_api_key),
@@ -113,7 +120,13 @@ async def health_check():
 
 @app.get("/api/trending", response_model=list[MovieItem])
 async def get_trending(language: str = Query(default="All Languages")):
-    """Public guest endpoint returning weekly trending movies from TMDb (with catalog fallback)."""
+    """Public guest endpoint returning weekly trending movies (1h TTLCache + catalog fallback)."""
+    cache: TTLCache[str, list[dict[str, Any]]] = app.state.trending_cache
+    cache_key = f"trending:{language}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     tmdb: TMDBService = app.state.tmdb_service
     vs: VectorStoreManager = app.state.vector_store
     movies = await tmdb.fetch_trending(language)
@@ -122,12 +135,28 @@ async def get_trending(language: str = Query(default="All Languages")):
     for m in movies:
         if not m.get("vibe_reason"):
             m["vibe_reason"] = m.get("overview", "")
+    cache[cache_key] = movies
     return movies
 
 
 @app.post("/api/discover", response_model=DiscoverResponse)
 async def discover_movies(payload: DiscoverRequest):
-    """Run the LangGraph discovery pipeline for Vibe or Specific Movie Name queries."""
+    """Run the LangGraph discovery pipeline with 15-min TTLCache for identical queries."""
+    cache: TTLCache[str, DiscoverResponse] = app.state.discover_cache
+    cache_key = "|".join(
+        [
+            payload.mode,
+            payload.query.strip().lower(),
+            payload.language,
+            payload.industry,
+            payload.vibe_preference,
+            str(payload.limit),
+        ]
+    )
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     graph = app.state.discover_graph
     result = await graph.ainvoke(
         {
@@ -140,6 +169,8 @@ async def discover_movies(payload: DiscoverRequest):
             "effective_prompt": payload.query,
             "target_movie": None,
             "target_trailer_url": None,
+            "target_embed_url": None,
+            "target_video_id": None,
             "candidates": [],
             "best_distance": 999.0,
             "fallback_triggered": False,
@@ -149,16 +180,20 @@ async def discover_movies(payload: DiscoverRequest):
         }
     )
 
-    return DiscoverResponse(
+    response = DiscoverResponse(
         mode=payload.mode,
         query=payload.query,
         target_movie=result.get("target_movie"),
         target_trailer_url=result.get("target_trailer_url"),
+        target_embed_url=result.get("target_embed_url"),
+        target_video_id=result.get("target_video_id"),
         recommendations=result.get("recommendations", []),
         fallback_triggered=result.get("fallback_triggered", False),
         best_distance=round(float(result.get("best_distance", 999.0)), 4),
         pipeline_steps=result.get("pipeline_steps", []),
     )
+    cache[cache_key] = response
+    return response
 
 
 @app.get("/api/movie/{movie_id}", response_model=MovieDetailResponse)
@@ -167,7 +202,13 @@ async def get_movie_detail(
     language: str = Query(default="All Languages"),
     industry: str = Query(default="🌟 All Cinema Regions"),
 ):
-    """Fetch movie metadata, YouTube trailer URL, and deduplicated 'More Like This' list."""
+    """Fetch movie metadata, direct YouTube trailer embed, and deduplicated 'More Like This' (24h cached)."""
+    cache: TTLCache[str, MovieDetailResponse] = app.state.detail_cache
+    cache_key = f"{movie_id}:{language}:{industry}"
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     tmdb: TMDBService = app.state.tmdb_service
     vs: VectorStoreManager = app.state.vector_store
     graph = app.state.discover_graph
@@ -178,8 +219,10 @@ async def get_movie_detail(
     if not movie:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Movie not found.")
 
-    trailer_url = await tmdb.fetch_trailer_url(movie_id)
-    rec_state = await graph.ainvoke(
+    trailer_task = tmdb.fetch_trailer_info(
+        movie_id, title=movie.get("title", ""), year=movie.get("year", "")
+    )
+    graph_task = graph.ainvoke(
         {
             "query": f"{movie['title']} {movie.get('genres', '')}",
             "mode": "vibe",
@@ -189,7 +232,9 @@ async def get_movie_detail(
             "limit": 8,
             "effective_prompt": f"{movie['title']} {movie.get('genres', '')} {movie.get('overview', '')[:120]}",
             "target_movie": movie,
-            "target_trailer_url": trailer_url,
+            "target_trailer_url": None,
+            "target_embed_url": None,
+            "target_video_id": None,
             "candidates": [],
             "best_distance": 999.0,
             "fallback_triggered": False,
@@ -199,8 +244,18 @@ async def get_movie_detail(
         }
     )
 
+    trailer_info, rec_state = await asyncio.gather(trailer_task, graph_task)
     similar = _dedupe_movies(rec_state.get("recommendations", []), exclude_movie=movie)[:8]
-    return MovieDetailResponse(movie=movie, trailer_url=trailer_url, similar_movies=similar)
+
+    response = MovieDetailResponse(
+        movie=movie,
+        trailer_url=trailer_info.get("trailer_url"),
+        youtube_embed_url=trailer_info.get("youtube_embed_url"),
+        video_id=trailer_info.get("video_id"),
+        similar_movies=similar,
+    )
+    cache[cache_key] = response
+    return response
 
 
 @app.post("/api/auth/login", response_model=AuthResponse)
@@ -220,6 +275,26 @@ async def get_user_memory(auth: tuple[str, str] = Depends(_extract_auth_headers)
     uid, token = auth
     fb: FirebaseService = app.state.firebase_service
     return await fb.get_user_memory(uid, token)
+
+
+@app.post("/api/user/favorites", response_model=UserMemoryResponse)
+async def save_user_favorite(
+    payload: FavoriteToggleRequest,
+    auth: tuple[str, str] = Depends(_extract_auth_headers),
+):
+    uid, token = auth
+    fb: FirebaseService = app.state.firebase_service
+    return await fb.save_favorite(uid, token, payload.movie.model_dump())
+
+
+@app.delete("/api/user/favorites/{movie_id}", response_model=UserMemoryResponse)
+async def remove_user_favorite(
+    movie_id: int,
+    auth: tuple[str, str] = Depends(_extract_auth_headers),
+):
+    uid, token = auth
+    fb: FirebaseService = app.state.firebase_service
+    return await fb.remove_favorite(uid, token, movie_id)
 
 
 @app.post("/api/user/favorites/toggle", response_model=UserMemoryResponse)
@@ -246,7 +321,7 @@ async def add_user_history(
 ):
     uid, token = auth
     fb: FirebaseService = app.state.firebase_service
-    return await fb.add_history(uid, token, payload.query)
+    return await fb.add_history(uid, token, payload.query, mode=payload.mode)
 
 
 @app.delete("/api/user/history/{index}", response_model=UserMemoryResponse)
@@ -274,4 +349,3 @@ async def update_user_preference(
     uid, token = auth
     fb: FirebaseService = app.state.firebase_service
     return await fb.set_vibe_preference(uid, token, payload.vibe_preference)
-

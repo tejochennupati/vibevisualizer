@@ -32,6 +32,8 @@ class AgentState(TypedDict):
     effective_prompt: str
     target_movie: Optional[dict[str, Any]]
     target_trailer_url: Optional[str]
+    target_embed_url: Optional[str]
+    target_video_id: Optional[str]
     candidates: list[dict[str, Any]]
     best_distance: float
     fallback_triggered: bool
@@ -82,6 +84,8 @@ def build_discover_graph(
 
         target_movie = state.get("target_movie")
         target_trailer = state.get("target_trailer_url")
+        target_embed = state.get("target_embed_url")
+        target_vid = state.get("target_video_id")
 
         if mode == "title":
             steps.append(f"Router: Locating target film '{query}' via TMDb")
@@ -89,7 +93,14 @@ def build_discover_graph(
             if not target_movie:
                 target_movie = vector_store.find_movie_by_title(query)
             if target_movie:
-                target_trailer = await tmdb_service.fetch_trailer_url(int(target_movie["id"]))
+                trailer_info = await tmdb_service.fetch_trailer_info(
+                    int(target_movie["id"]),
+                    title=target_movie.get("title", ""),
+                    year=target_movie.get("year", ""),
+                )
+                target_trailer = trailer_info.get("trailer_url")
+                target_embed = trailer_info.get("youtube_embed_url")
+                target_vid = trailer_info.get("video_id")
                 effective_prompt = (
                     f"{target_movie['title']} {target_movie['genres']} "
                     f"{target_movie.get('overview', '')[:140]}"
@@ -107,6 +118,8 @@ def build_discover_graph(
             "effective_prompt": effective_prompt,
             "target_movie": target_movie,
             "target_trailer_url": target_trailer,
+            "target_embed_url": target_embed,
+            "target_video_id": target_vid,
             "pipeline_steps": steps,
         }
 

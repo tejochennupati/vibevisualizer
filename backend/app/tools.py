@@ -1,14 +1,16 @@
-"""Tools schema, region/language filtering, Google CSE search, and Groq JSON helpers."""
+"""Tools schema, region/language filtering, Google CSE search, and YouTube trailer helpers."""
 
 import json
 import re
 import urllib.parse
-from typing import Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import httpx
 
 from .config import Settings
-from .tmdb_service import TMDBService
+
+if TYPE_CHECKING:
+    from .tmdb_service import TMDBService
 
 LANGUAGE_TO_CODES: dict[str, set[str]] = {
     "Telugu": {"te"},
@@ -72,6 +74,21 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         },
     },
 ]
+
+_YT_ID_PATTERNS = (
+    re.compile(r"(?:v=|youtu\.be/|/embed/|/shorts/)([A-Za-z0-9_-]{11})"),
+)
+
+
+def extract_youtube_video_id(url: str | None) -> Optional[str]:
+    """Extract an 11-character YouTube video ID from any watch/short/embed URL."""
+    if not url:
+        return None
+    for pat in _YT_ID_PATTERNS:
+        m = pat.search(url)
+        if m:
+            return m.group(1)
+    return None
 
 
 def filter_candidates_by_filters(
@@ -175,17 +192,90 @@ async def google_cse_search(
     return []
 
 
+async def google_cse_youtube_trailer(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    title: str,
+    year: str = "",
+) -> Optional[str]:
+    """Fallback trailer video ID lookup via Google CSE restricted to youtube.com/watch."""
+    if not settings.google_search_api_key or not settings.google_cse_id or not title:
+        return None
+
+    clean_year = year if year and year != "N/A" else ""
+    search_q = f"{title} {clean_year} official trailer site:youtube.com/watch".strip()
+    req_url = (
+        f"https://www.googleapis.com/customsearch/v1"
+        f"?key={settings.google_search_api_key}"
+        f"&cx={settings.google_cse_id}"
+        f"&q={urllib.parse.quote(search_q)}"
+        f"&num=3"
+    )
+    try:
+        res = await client.get(req_url, timeout=5.0)
+        if res.status_code == 200:
+            for it in res.json().get("items", []):
+                vid = extract_youtube_video_id(it.get("link"))
+                if vid:
+                    return vid
+    except Exception:
+        pass
+    return None
+
+
+async def resolve_youtube_trailer_fallback(
+    client: httpx.AsyncClient,
+    settings: Settings,
+    title: str,
+    year: str = "",
+) -> Optional[str]:
+    """Resolve an exact 11-char YouTube videoId via Google CSE then YouTube public search."""
+    if not title:
+        return None
+
+    cse_vid = await google_cse_youtube_trailer(client, settings, title, year)
+    if cse_vid:
+        return cse_vid
+
+    clean_year = year if year and year != "N/A" else ""
+    q = f"{title} {clean_year} official trailer".strip()
+    try:
+        res = await client.get(
+            "https://www.youtube.com/results",
+            params={"search_query": q},
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                )
+            },
+            timeout=6.0,
+        )
+        if res.status_code == 200:
+            matches = re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', res.text)
+            if matches:
+                return matches[0]
+    except Exception:
+        pass
+    return None
+
+
 async def execute_tool_call(
     tool_name: str,
     arguments: dict[str, Any],
     candidate_pool: list[dict[str, Any]],
-    tmdb_service: TMDBService,
+    tmdb_service: "TMDBService",
 ) -> dict[str, Any]:
     """Execute Groq-requested tool call against TMDb or candidate filters."""
     if tool_name == "get_movie_trailer":
         m_id = arguments.get("movie_id")
-        trailer_url = await tmdb_service.fetch_trailer_url(int(m_id)) if m_id else None
-        return {"movie_id": m_id, "trailer_url": trailer_url}
+        m_title = str(arguments.get("movie_title") or "")
+        trailer_info = (
+            await tmdb_service.fetch_trailer_info(int(m_id), title=m_title)
+            if m_id
+            else {"trailer_url": None, "youtube_embed_url": None, "video_id": None}
+        )
+        return {"movie_id": m_id, **trailer_info}
 
     if tool_name == "filter_movies_by_criteria":
         min_rating = float(arguments.get("min_rating") or 0.0)
@@ -202,4 +292,3 @@ async def execute_tool_call(
         return {"filtered_candidates": filtered}
 
     return {}
-

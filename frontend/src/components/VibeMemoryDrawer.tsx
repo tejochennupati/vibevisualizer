@@ -4,6 +4,7 @@ import { Brain, History, Play, Search, Star, Trash2, X } from "lucide-react";
 import {
   VIBE_PREFERENCE_OPTIONS,
   type MovieItem,
+  type SearchMode,
   type UserMemory,
 } from "../types/cinema";
 import { PosterImage } from "./PosterImage";
@@ -18,9 +19,21 @@ interface VibeMemoryDrawerProps {
   onSelectMovie: (movie: MovieItem) => void;
   onRemoveFavorite: (movie: MovieItem) => void;
   onClearFavorites: () => void;
-  onRerunHistoryQuery: (query: string) => void;
+  onRerunHistoryQuery: (query: string, mode: SearchMode) => void;
   onDeleteHistoryItem: (index: number) => void;
   onClearHistory: () => void;
+}
+
+function formatTimestamp(iso: string): string {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  } catch {
+    return "";
+  }
 }
 
 export function VibeMemoryDrawer({
@@ -121,7 +134,7 @@ export function VibeMemoryDrawer({
                       src={fav.poster}
                       alt={fav.title}
                       year={fav.year}
-                      className="h-14 w-10 rounded-lg object-cover"
+                      className="h-14 w-10 shrink-0 rounded-lg object-cover"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-sm font-bold text-white">
@@ -137,7 +150,7 @@ export function VibeMemoryDrawer({
                         onSelectMovie(fav);
                         onClose();
                       }}
-                      title="View Details"
+                      title="View Details & Trailer"
                       className="rounded-lg border border-white/10 bg-white/5 p-2 text-indigo-300 hover:border-[#6366f1]"
                     >
                       <Play className="h-3.5 w-3.5" />
@@ -160,21 +173,26 @@ export function VibeMemoryDrawer({
             )
           ) : memory.history.length > 0 ? (
             <div className="space-y-2">
-              {memory.history.map((pastQuery, idx) => (
+              {memory.history.map((item, idx) => (
                 <div
-                  key={`${pastQuery}-${idx}`}
+                  key={`${item.query}-${idx}`}
                   className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#131520] px-3 py-2.5"
                 >
                   <button
                     type="button"
                     onClick={() => {
-                      onRerunHistoryQuery(pastQuery);
+                      onRerunHistoryQuery(item.query, item.mode);
                       onClose();
                     }}
                     className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-slate-200 hover:text-indigo-300"
                   >
                     <Search className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-                    <span className="truncate">{pastQuery}</span>
+                    <span className="truncate">{item.query}</span>
+                    {item.timestamp && (
+                      <span className="ml-auto shrink-0 text-[10px] text-slate-500">
+                        {formatTimestamp(item.timestamp)}
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -221,4 +239,3 @@ export function VibeMemoryDrawer({
     </div>
   );
 }
-
