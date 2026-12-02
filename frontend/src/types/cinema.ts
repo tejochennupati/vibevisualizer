@@ -37,6 +37,7 @@ export interface DiscoverResponse {
   fallback_triggered: boolean;
   best_distance: number;
   pipeline_steps: string[];
+  status_note?: string | null;
 }
 
 export interface MovieDetailResponse {

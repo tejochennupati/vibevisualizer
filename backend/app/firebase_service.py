@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,7 @@ class FirebaseService:
     def __init__(self, client: httpx.AsyncClient, settings: Settings) -> None:
         self._client = client
         self._settings = settings
+        self._local_lock = threading.Lock()
 
     def _require_auth_key(self) -> str:
         if not self._settings.firebase_api_key:
@@ -109,21 +111,23 @@ class FirebaseService:
 
     def _read_local_user(self, local_id: str) -> dict[str, Any]:
         p = self._local_user_path(local_id)
-        if not p.exists():
-            return {}
-        try:
-            with p.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            return {}
+        with self._local_lock:
+            if not p.exists():
+                return {}
+            try:
+                with p.open("r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return data if isinstance(data, dict) else {}
+            except Exception:
+                return {}
 
     def _write_local_user(self, local_id: str, data: dict[str, Any]) -> None:
         p = self._local_user_path(local_id)
-        tmp = f"{p}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, p)
+        with self._local_lock:
+            tmp = f"{p}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp, p)
 
     async def _ensure_profile(
         self, local_id: str, id_token: str, email: str
@@ -163,18 +167,23 @@ class FirebaseService:
                 json={"email": email.strip(), "password": password, "returnSecureToken": True},
                 timeout=8.0,
             )
-            data = res.json()
         except Exception as exc:
+            logger.warning("Firebase login transport failure: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Firebase authentication unreachable: {exc}",
-            ) from exc
+                detail="Firebase authentication service is temporarily unavailable.",
+            ) from None
+
+        try:
+            data = res.json()
+        except ValueError:
+            data = {}
 
         if res.status_code != 200:
-            raw_msg = data.get("error", {}).get("message", "Login failed.")
+            raw_msg = str((data.get("error") or {}).get("message") or "Login failed.")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=_friendly_firebase_error(raw_msg, f"Login error: {raw_msg}"),
+                detail=_friendly_firebase_error(raw_msg, "Invalid email or password."),
             )
 
         await self._ensure_profile(data["localId"], data["idToken"], data["email"])
@@ -196,18 +205,23 @@ class FirebaseService:
                 json={"email": email.strip(), "password": password, "returnSecureToken": True},
                 timeout=8.0,
             )
-            data = res.json()
         except Exception as exc:
+            logger.warning("Firebase signup transport failure: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Firebase signup unreachable: {exc}",
-            ) from exc
+                detail="Firebase signup service is temporarily unavailable.",
+            ) from None
+
+        try:
+            data = res.json()
+        except ValueError:
+            data = {}
 
         if res.status_code != 200:
-            raw_msg = data.get("error", {}).get("message", "Sign up failed.")
+            raw_msg = str((data.get("error") or {}).get("message") or "Sign up failed.")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=_friendly_firebase_error(raw_msg, f"Sign up error: {raw_msg}"),
+                detail=_friendly_firebase_error(raw_msg, "Could not create account."),
             )
 
         await self._ensure_profile(data["localId"], data["idToken"], data["email"])
@@ -217,6 +231,58 @@ class FirebaseService:
             "idToken": data["idToken"],
             "refreshToken": data.get("refreshToken", ""),
             "expiresIn": str(data.get("expiresIn", "3600")),
+        }
+
+    async def refresh_session(self, refresh_token: str) -> dict[str, Any]:
+        """Exchange a Firebase refreshToken for a fresh ID token."""
+        api_key = self._require_auth_key()
+        url = f"https://securetoken.googleapis.com/v1/token?key={api_key}"
+        try:
+            res = await self._client.post(
+                url,
+                data={"grant_type": "refresh_token", "refresh_token": refresh_token.strip()},
+                timeout=8.0,
+            )
+        except Exception as exc:
+            logger.warning("Firebase token refresh transport failure: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Session refresh service is temporarily unavailable.",
+            ) from None
+
+        try:
+            data = res.json()
+        except ValueError:
+            data = {}
+
+        if res.status_code != 200 or not data.get("id_token") or not data.get("user_id"):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session expired. Please log in again.",
+            )
+
+        id_token = str(data["id_token"])
+        local_id = str(data["user_id"])
+        email = ""
+        try:
+            lookup = await self._client.post(
+                f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={api_key}",
+                json={"idToken": id_token},
+                timeout=6.0,
+            )
+            if lookup.status_code == 200:
+                users = lookup.json().get("users", [])
+                if users:
+                    email = str(users[0].get("email") or "")
+        except Exception:
+            pass
+
+        return {
+            "email": email,
+            "localId": local_id,
+            "idToken": id_token,
+            "refreshToken": str(data.get("refresh_token") or refresh_token),
+            "expiresIn": str(data.get("expires_in") or "3600"),
         }
 
     async def verify_user_token(self, local_id: str, id_token: str) -> str:
@@ -236,7 +302,11 @@ class FirebaseService:
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Session expired or invalid. Please log in again.",
                 )
-            users = res.json().get("users", [])
+            try:
+                body = res.json()
+            except ValueError:
+                body = {}
+            users = body.get("users", [])
             if not users or users[0].get("localId") != uid:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -245,10 +315,11 @@ class FirebaseService:
         except HTTPException:
             raise
         except Exception as exc:
+            logger.warning("Firebase token lookup transport failure: %s", type(exc).__name__)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Firebase token verification failed: {exc}",
-            ) from exc
+                detail="Firebase token verification service is temporarily unavailable.",
+            ) from None
         return uid
 
     async def _read_raw_user_doc(self, uid: str, id_token: str) -> dict[str, Any]:
@@ -294,55 +365,96 @@ class FirebaseService:
     ) -> None:
         url = self._rtdb_user_url(local_id, id_token, subpath)
         if url:
-            res = await self._client.put(url, json=payload, timeout=6.0)
-            if res.status_code in (401, 403):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Firebase RTDB write unauthorized. Please log in again.",
-                )
-            if res.status_code == 200:
-                return
-            if res.status_code != 404 and res.status_code >= 400:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="Failed to persist user data to Firebase RTDB.",
-                )
+            try:
+                res = await self._client.put(url, json=payload, timeout=6.0)
+                if res.status_code in (401, 403):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Firebase RTDB write unauthorized. Please log in again.",
+                    )
+                if res.status_code == 200:
+                    return
+                if res.status_code != 404 and res.status_code >= 400:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Failed to persist user data to Firebase RTDB.",
+                    )
+            except HTTPException:
+                raise
+            except (httpx.ConnectError, httpx.RequestError, httpx.TimeoutException) as exc:
+                logger.warning("Firebase RTDB write fallback (%s)", type(exc).__name__)
 
-        # Fallback when RTDB instance is not yet provisioned (404)
-        user_doc = self._read_local_user(local_id)
-        parts = [p for p in subpath.split("/") if p]
-        cursor = user_doc
-        for part in parts[:-1]:
-            if not isinstance(cursor.get(part), dict):
-                cursor[part] = {}
-            cursor = cursor[part]
-        cursor[parts[-1]] = payload
-        self._write_local_user(local_id, user_doc)
+        # Fallback when RTDB instance is unreachable or not provisioned
+        with self._local_lock:
+            p = self._local_user_path(local_id)
+            user_doc: dict[str, Any] = {}
+            if p.exists():
+                try:
+                    with p.open("r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, dict):
+                            user_doc = loaded
+                except Exception:
+                    user_doc = {}
+            parts = [part for part in subpath.split("/") if part]
+            cursor = user_doc
+            for part in parts[:-1]:
+                if not isinstance(cursor.get(part), dict):
+                    cursor[part] = {}
+                cursor = cursor[part]
+            cursor[parts[-1]] = payload
+            tmp = f"{p}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(user_doc, f, indent=2)
+            os.replace(tmp, p)
 
     async def _delete_subpath(
         self, local_id: str, id_token: str, subpath: str
     ) -> None:
         url = self._rtdb_user_url(local_id, id_token, subpath)
         if url:
-            res = await self._client.delete(url, timeout=6.0)
-            if res.status_code in (401, 403):
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Firebase RTDB delete unauthorized. Please log in again.",
-                )
-            if res.status_code == 200:
-                return
+            try:
+                res = await self._client.delete(url, timeout=6.0)
+                if res.status_code in (401, 403):
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Firebase RTDB delete unauthorized. Please log in again.",
+                    )
+                if res.status_code == 200:
+                    return
+                if res.status_code != 404 and res.status_code >= 400:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Failed to update user data in Firebase RTDB.",
+                    )
+            except HTTPException:
+                raise
+            except (httpx.ConnectError, httpx.RequestError, httpx.TimeoutException) as exc:
+                logger.warning("Firebase RTDB delete fallback (%s)", type(exc).__name__)
 
-        user_doc = self._read_local_user(local_id)
-        parts = [p for p in subpath.split("/") if p]
-        cursor: Any = user_doc
-        for part in parts[:-1]:
-            if not isinstance(cursor, dict) or part not in cursor:
+        with self._local_lock:
+            p = self._local_user_path(local_id)
+            if not p.exists():
                 return
-            cursor = cursor[part]
-        if isinstance(cursor, dict):
-            cursor.pop(parts[-1], None)
-            self._write_local_user(local_id, user_doc)
+            try:
+                with p.open("r", encoding="utf-8") as f:
+                    user_doc = json.load(f)
+            except Exception:
+                return
+            if not isinstance(user_doc, dict):
+                return
+            parts = [part for part in subpath.split("/") if part]
+            cursor: Any = user_doc
+            for part in parts[:-1]:
+                if not isinstance(cursor, dict) or part not in cursor:
+                    return
+                cursor = cursor[part]
+            if isinstance(cursor, dict):
+                cursor.pop(parts[-1], None)
+                tmp = f"{p}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(user_doc, f, indent=2)
+                os.replace(tmp, p)
 
     async def save_favorite(
         self, local_id: str, id_token: str, movie: dict[str, Any]

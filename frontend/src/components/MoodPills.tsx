@@ -1,5 +1,7 @@
 "use client";
 
+import { MotionReveal } from "./MotionReveal";
+
 interface MoodPill {
   emoji: string;
   label: string;
@@ -40,18 +42,24 @@ interface MoodPillsProps {
 
 export function MoodPills({ onSelectPrompt }: MoodPillsProps) {
   return (
-    <div className="mt-5 flex flex-wrap justify-center gap-2">
-      {DEFAULT_MOOD_PILLS.map((pill) => (
-        <button
+    <div className="mx-auto mt-3.5 flex w-full max-w-4xl flex-wrap items-center justify-center gap-2 sm:mt-4 sm:gap-2.5">
+      {DEFAULT_MOOD_PILLS.map((pill, idx) => (
+        <MotionReveal
           key={pill.label}
-          type="button"
-          onClick={() => onSelectPrompt(pill.prompt)}
-          className="rounded-full border border-white/10 bg-white/5 px-3.5 py-1.5 text-xs font-medium text-slate-300 transition hover:border-[#6366f1] hover:bg-[#6366f1]/25 hover:text-white"
+          delay={0.32 + idx * 0.04}
+          y={10}
+          blur={4}
         >
-          {pill.emoji} {pill.label}
-        </button>
+          <button
+            type="button"
+            onClick={() => onSelectPrompt(pill.prompt)}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-[11px] font-medium text-zinc-300 backdrop-blur-sm transition-all duration-200 hover:border-white/25 hover:bg-white/[0.09] hover:text-white sm:px-3.5 sm:text-xs"
+          >
+            <span aria-hidden="true">{pill.emoji}</span>
+            <span>{pill.label}</span>
+          </button>
+        </MotionReveal>
       ))}
     </div>
   );
 }
-

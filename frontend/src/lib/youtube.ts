@@ -35,7 +35,16 @@ export function getYouTubeWatchUrl(
 ): string | null {
   const id = explicitVideoId || extractYouTubeId(url);
   if (id) return `https://www.youtube.com/watch?v=${id}`;
-  return url || null;
+  if (!url) return null;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function getYouTubeSearchFallbackUrl(title: string, year?: string): string {

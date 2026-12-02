@@ -1,6 +1,7 @@
 "use client";
 
 import { Brain, History, Play, Search, Star, Trash2, X } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import {
   VIBE_PREFERENCE_OPTIONS,
   type MovieItem,
@@ -53,28 +54,32 @@ export function VibeMemoryDrawer({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm">
-      <aside className="flex h-full w-full max-w-md flex-col border-l border-white/10 bg-[#0d0f18] p-6 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/75 backdrop-blur-sm">
+      <aside className="flex h-full w-full max-w-md flex-col border-l border-white/[0.09] bg-[#09090b] p-6 shadow-2xl">
         <div className="mb-5 flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Brain className="h-5 w-5 text-[#a5b4fc]" />
-            <h2 className="text-lg font-extrabold text-white">Vibe Memory</h2>
+            <Brain className="h-5 w-5 text-white" />
+            <h2 className="text-lg font-extrabold text-[#f8fafc]">
+              Vibe Memory
+            </h2>
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             onClick={onClose}
             aria-label="Close Vibe Memory drawer"
-            className="rounded-xl border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:border-[#6366f1] hover:text-white"
+            className="rounded-xl border border-white/[0.09] bg-[#111114] text-[#a1a1aa] hover:border-white/30 hover:text-white"
           >
             <X className="h-4 w-4" />
-          </button>
+          </Button>
         </div>
 
         {/* Global Preferred Vibe Selector */}
-        <div className="mb-5 rounded-2xl border border-white/10 bg-[#131520] p-3.5">
+        <div className="mb-5 rounded-2xl border border-white/[0.09] bg-[#111114] p-3.5">
           <label
             htmlFor="preferred-vibe-select"
-            className="mb-1.5 block text-xs font-semibold text-indigo-300"
+            className="mb-1.5 block text-xs font-semibold text-[#d4d4d8]"
           >
             ⚡ Global Preferred Vibe
           </label>
@@ -82,7 +87,7 @@ export function VibeMemoryDrawer({
             id="preferred-vibe-select"
             value={memory.vibe_preference}
             onChange={(e) => onChangePreference(e.target.value)}
-            className="w-full rounded-xl border border-white/10 bg-[#090a0f] px-3 py-2 text-sm text-white focus:border-[#6366f1] focus:outline-none"
+            className="h-9 w-full rounded-xl border border-white/10 bg-[#09090b] px-3 text-sm text-[#f8fafc] focus:border-white/40 focus:outline-none"
           >
             {VIBE_PREFERENCE_OPTIONS.map((opt) => (
               <option key={opt} value={opt}>
@@ -93,14 +98,14 @@ export function VibeMemoryDrawer({
         </div>
 
         {/* Tabs */}
-        <div className="mb-4 grid grid-cols-2 gap-2 rounded-xl border border-white/10 bg-black/40 p-1">
+        <div className="mb-4 grid grid-cols-2 gap-2 rounded-xl border border-white/[0.09] bg-[#111114] p-1">
           <button
             type="button"
             onClick={() => onTabChange("favorites")}
             className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
               activeTab === "favorites"
-                ? "bg-[#6366f1] text-white"
-                : "text-slate-400 hover:text-white"
+                ? "bg-white text-[#09090b]"
+                : "text-[#a1a1aa] hover:text-white"
             }`}
           >
             <Star className="h-3.5 w-3.5" />
@@ -111,8 +116,8 @@ export function VibeMemoryDrawer({
             onClick={() => onTabChange("history")}
             className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition ${
               activeTab === "history"
-                ? "bg-[#6366f1] text-white"
-                : "text-slate-400 hover:text-white"
+                ? "bg-white text-[#09090b]"
+                : "text-[#a1a1aa] hover:text-white"
             }`}
           >
             <History className="h-3.5 w-3.5" />
@@ -128,7 +133,7 @@ export function VibeMemoryDrawer({
                 {memory.favorites.map((fav) => (
                   <div
                     key={fav.id}
-                    className="flex items-center gap-3 rounded-xl border border-white/10 bg-[#131520] p-2.5"
+                    className="flex items-center gap-3 rounded-xl border border-white/[0.09] bg-[#111114] p-2.5"
                   >
                     <PosterImage
                       src={fav.poster}
@@ -137,11 +142,14 @@ export function VibeMemoryDrawer({
                       className="h-14 w-10 shrink-0 rounded-lg object-cover"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-bold text-white">
+                      <div className="truncate text-sm font-bold text-[#f8fafc]">
                         {fav.title}
                       </div>
-                      <div className="text-xs text-slate-400">
-                        {fav.year} • ⭐ {fav.rating.toFixed(1)}
+                      <div className="text-xs text-[#a1a1aa]">
+                        {fav.year} •{" "}
+                        <span className="font-semibold text-[#f59e0b]">
+                          ⭐ {fav.rating.toFixed(1)}
+                        </span>
                       </div>
                     </div>
                     <button
@@ -151,7 +159,7 @@ export function VibeMemoryDrawer({
                         onClose();
                       }}
                       title="View Details & Trailer"
-                      className="rounded-lg border border-white/10 bg-white/5 p-2 text-indigo-300 hover:border-[#6366f1]"
+                      className="rounded-lg border border-white/10 bg-[#18181b] p-2 text-white hover:border-white/30"
                     >
                       <Play className="h-3.5 w-3.5" />
                     </button>
@@ -159,7 +167,7 @@ export function VibeMemoryDrawer({
                       type="button"
                       onClick={() => onRemoveFavorite(fav)}
                       title="Remove from Favorites"
-                      className="rounded-lg border border-white/10 bg-white/5 p-2 text-rose-400 hover:border-rose-500/50"
+                      className="rounded-lg border border-white/10 bg-[#18181b] p-2 text-[#a1a1aa] hover:border-[#ef4444]/60 hover:text-[#ef4444]"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -167,7 +175,7 @@ export function VibeMemoryDrawer({
                 ))}
               </div>
             ) : (
-              <p className="py-10 text-center text-sm text-slate-400">
+              <p className="py-10 text-center text-sm text-[#a1a1aa]">
                 No saved movies yet. Click Save on any film card!
               </p>
             )
@@ -176,7 +184,7 @@ export function VibeMemoryDrawer({
               {memory.history.map((item, idx) => (
                 <div
                   key={`${item.query}-${idx}`}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#131520] px-3 py-2.5"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.09] bg-[#111114] px-3 py-2.5"
                 >
                   <button
                     type="button"
@@ -184,12 +192,12 @@ export function VibeMemoryDrawer({
                       onRerunHistoryQuery(item.query, item.mode);
                       onClose();
                     }}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-slate-200 hover:text-indigo-300"
+                    className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium text-[#e4e4e7] hover:text-white"
                   >
-                    <Search className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                    <Search className="h-3.5 w-3.5 shrink-0 text-[#a1a1aa]" />
                     <span className="truncate">{item.query}</span>
                     {item.timestamp && (
-                      <span className="ml-auto shrink-0 text-[10px] text-slate-500">
+                      <span className="ml-auto shrink-0 text-[10px] text-[#71717a]">
                         {formatTimestamp(item.timestamp)}
                       </span>
                     )}
@@ -198,7 +206,7 @@ export function VibeMemoryDrawer({
                     type="button"
                     onClick={() => onDeleteHistoryItem(idx)}
                     title="Delete history entry"
-                    className="rounded-lg p-1.5 text-slate-400 hover:text-rose-400"
+                    className="rounded-lg p-1.5 text-[#a1a1aa] hover:text-[#ef4444]"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -206,33 +214,36 @@ export function VibeMemoryDrawer({
               ))}
             </div>
           ) : (
-            <p className="py-10 text-center text-sm text-slate-400">
-              No search history yet. Run a vibe or title search to track it here.
+            <p className="py-10 text-center text-sm text-[#a1a1aa]">
+              No search history yet. Run a vibe or title search to track it
+              here.
             </p>
           )}
         </div>
 
         {/* Footer Clear Action */}
-        <div className="mt-4 border-t border-white/10 pt-4">
+        <div className="mt-4 border-t border-white/[0.09] pt-4">
           {activeTab === "favorites" && memory.favorites.length > 0 && (
-            <button
+            <Button
               type="button"
+              variant="outline"
               onClick={onClearFavorites}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 py-2.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/20"
+              className="w-full gap-2 rounded-xl border-[#ef4444]/40 bg-[#ef4444]/10 text-xs font-semibold text-red-200 hover:bg-[#ef4444]/20"
             >
               <Trash2 className="h-4 w-4" />
               Clear All Favorites
-            </button>
+            </Button>
           )}
           {activeTab === "history" && memory.history.length > 0 && (
-            <button
+            <Button
               type="button"
+              variant="outline"
               onClick={onClearHistory}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 py-2.5 text-xs font-semibold text-rose-200 transition hover:bg-rose-500/20"
+              className="w-full gap-2 rounded-xl border-[#ef4444]/40 bg-[#ef4444]/10 text-xs font-semibold text-red-200 hover:bg-[#ef4444]/20"
             >
               <Trash2 className="h-4 w-4" />
               Clear All History
-            </button>
+            </Button>
           )}
         </div>
       </aside>

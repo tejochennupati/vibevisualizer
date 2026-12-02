@@ -1,7 +1,7 @@
 """Pydantic request and response models for VibeVisualizer API."""
 
 from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class MovieItem(BaseModel):
@@ -22,6 +22,14 @@ class MovieItem(BaseModel):
     match_score: Optional[int] = None
     savedAt: Optional[str] = None
 
+    @field_validator("poster")
+    @classmethod
+    def _validate_poster_scheme(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned.startswith(("https://", "http://")):
+            raise ValueError("Poster URL must start with http:// or https://")
+        return cleaned
+
 
 class DiscoverRequest(BaseModel):
     """Payload for POST /api/discover."""
@@ -31,7 +39,7 @@ class DiscoverRequest(BaseModel):
     language: str = "All Languages"
     industry: str = "🌟 All Cinema Regions"
     vibe_preference: str = "All Vibes"
-    limit: int = Field(default=12, ge=4, le=20)
+    limit: int = Field(default=20, ge=4, le=30)
 
 
 class DiscoverResponse(BaseModel):
@@ -47,6 +55,7 @@ class DiscoverResponse(BaseModel):
     fallback_triggered: bool = False
     best_distance: float = 999.0
     pipeline_steps: list[str] = Field(default_factory=list)
+    status_note: Optional[str] = None
 
 
 class MovieDetailResponse(BaseModel):
@@ -64,6 +73,12 @@ class AuthRequest(BaseModel):
 
     email: str = Field(..., min_length=3)
     password: str = Field(..., min_length=6)
+
+
+class RefreshTokenRequest(BaseModel):
+    """Firebase refresh token exchange payload."""
+
+    refresh_token: str = Field(..., min_length=10)
 
 
 class AuthResponse(BaseModel):

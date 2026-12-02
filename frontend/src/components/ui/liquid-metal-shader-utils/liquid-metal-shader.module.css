@@ -1,0 +1,34 @@
+.root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--liquid-metal-base, #09090b);
+  background-image:
+    radial-gradient(
+      circle at 22% 28%,
+      color-mix(in srgb, var(--liquid-metal-highlight, #ffffff) 14%, transparent),
+      transparent 52%
+    ),
+    radial-gradient(
+      circle at 78% 72%,
+      color-mix(in srgb, var(--liquid-metal-mid, #18181b) 55%, transparent),
+      transparent 55%
+    ),
+    linear-gradient(
+      135deg,
+      var(--liquid-metal-base, #09090b) 0%,
+      var(--liquid-metal-mid, #18181b) 52%,
+      var(--liquid-metal-base, #09090b) 100%
+    );
+}
+
+.canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.root[data-webgl="false"] .canvas {
+  display: none;
+}

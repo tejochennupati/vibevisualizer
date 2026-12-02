@@ -11,7 +11,14 @@ from typing import Any, Optional
 import numpy as np
 
 from .config import Settings
-from .tools import LANGUAGE_TO_CODES
+from .tools import (
+    LANGUAGE_TO_CODES,
+    build_title_query_variants,
+    extract_installment_order,
+    is_exact_title_match,
+    is_franchise_or_subtitle_match,
+    normalize_title_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +38,24 @@ except (ImportError, OSError) as exc:
         "SentenceTransformer unavailable (%s). Using lexical fallback.",
         exc,
     )
+
+
+def _has_valid_poster(movie: dict[str, Any]) -> bool:
+    """Reject catalog entries without a real HTTP(S) poster or with synthetic test fixtures."""
+    if not isinstance(movie, dict):
+        return False
+    poster = str(movie.get("poster") or "").strip()
+    if not poster.startswith(("https://", "http://")):
+        return False
+    lowered = poster.lower()
+    if lowered.endswith(("/", "/null", "/none", "/undefined")):
+        return False
+    if any(bad in lowered for bad in ("placeholder", "no-poster", "no_poster", "no-image", "wr33l29b8290918392")):
+        return False
+    overview = str(movie.get("overview") or "").strip()
+    if overview.startswith("Target movie search result for "):
+        return False
+    return True
 
 
 def _l2_normalize_rows(arr: np.ndarray) -> np.ndarray:
@@ -82,6 +107,9 @@ class VectorStoreManager:
                 self._unavailable_reason = (
                     "FAISS & SentenceTransformer blocked on host; running lexical catalog search."
                 )
+        elif self._index is None or self._index.ntotal == 0:
+            if self._model is not None and self._metadata:
+                self._build_numpy_fallback_index()
 
     @property
     def is_vector_ready(self) -> bool:
@@ -168,20 +196,73 @@ class VectorStoreManager:
                     return dict(m)
         return None
 
-    def find_movie_by_title(self, title: str) -> dict[str, Any] | None:
-        """Find best matching movie in local metadata by title (for offline fallback)."""
-        q = title.strip().lower()
-        if not q:
-            return None
+    def find_movies_by_title(
+        self, title: str, language: str = "All Languages"
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Find all distinct valid-poster catalog movies matching sanitized title variants."""
+        variants = build_title_query_variants(title)
+        if not variants:
+            return [], ""
+
+        preferred_codes = (
+            LANGUAGE_TO_CODES.get(language) if language != "All Languages" else None
+        )
         with self._mutex:
-            items = [dict(m) for m in self._metadata.values() if isinstance(m, dict) and m.get("id")]
-        exact = next((m for m in items if (m.get("title") or "").strip().lower() == q), None)
-        if exact:
-            return exact
-        partial = [m for m in items if q in (m.get("title") or "").lower()]
-        if partial:
-            return max(partial, key=lambda m: float(m.get("popularity") or 0.0))
-        return None
+            raw_items = [
+                dict(m)
+                for m in self._metadata.values()
+                if isinstance(m, dict) and m.get("id") and _has_valid_poster(m)
+            ]
+
+        seen_ids: set[int] = set()
+        items: list[dict[str, Any]] = []
+        for m in raw_items:
+            m_id = int(m["id"])
+            if m_id not in seen_ids:
+                seen_ids.add(m_id)
+                items.append(m)
+
+        def rank_key(m: dict[str, Any]) -> tuple[int, float, float]:
+            lang_hit = int(
+                bool(preferred_codes)
+                and (m.get("orig_lang") or "").lower() in preferred_codes
+            )
+            return (
+                lang_hit,
+                float(m.get("popularity") or 0.0),
+                float(m.get("rating") or 0.0),
+            )
+
+        for variant in variants:
+            exact = [
+                m
+                for m in items
+                if is_exact_title_match(m.get("title") or "", variant)
+            ]
+            if exact:
+                exact.sort(key=rank_key, reverse=True)
+                return exact, variant
+
+        for variant in variants:
+            franchise = [
+                m
+                for m in items
+                if is_franchise_or_subtitle_match(m.get("title") or "", variant)
+            ]
+            if franchise:
+                franchise.sort(
+                    key=lambda m: extract_installment_order(m.get("title") or "", m.get("year"))
+                )
+                return franchise[:8], variant
+
+        return [], variants[0]
+
+    def find_movie_by_title(
+        self, title: str, language: str = "All Languages"
+    ) -> dict[str, Any] | None:
+        """Find best matching valid-poster movie in local metadata by title."""
+        matches, _ = self.find_movies_by_title(title, language)
+        return matches[0] if matches else None
 
     def get_popular_movies(
         self, limit: int = 16, language: str = "All Languages"
@@ -193,7 +274,7 @@ class VectorStoreManager:
         unique: list[dict[str, Any]] = []
         allowed_codes = LANGUAGE_TO_CODES.get(language) if language != "All Languages" else None
         for m in items:
-            if not isinstance(m, dict) or not m.get("id"):
+            if not isinstance(m, dict) or not m.get("id") or not _has_valid_poster(m):
                 continue
             m_id = int(m["id"])
             if m_id in seen:
@@ -214,7 +295,7 @@ class VectorStoreManager:
         seen_ids: set[int] = set()
         scored: list[tuple[int, float, dict[str, Any]]] = []
         for m in items:
-            if not isinstance(m, dict) or not m.get("id"):
+            if not isinstance(m, dict) or not m.get("id") or not _has_valid_poster(m):
                 continue
             m_id = int(m["id"])
             if m_id in seen_ids:
@@ -245,48 +326,61 @@ class VectorStoreManager:
 
         if self.is_faiss_active:
             with self._mutex:
-                if self._index.ntotal == 0:
-                    return []
-                fetch_k = min(max(k * 2, k), self._index.ntotal)
-                distances, indices = self._index.search(q_vec, fetch_k)
+                if self._index.ntotal > 0:
+                    fetch_k = min(max(k * 2, k), self._index.ntotal)
+                    distances, indices = self._index.search(q_vec, fetch_k)
 
-                seen_ids: set[int] = set()
-                candidates: list[dict[str, Any]] = []
-                for idx, sq_dist in zip(indices[0], distances[0]):
-                    if idx == -1:
-                        continue
-                    m_obj = self._metadata.get(str(idx))
-                    if not isinstance(m_obj, dict) or not m_obj.get("id"):
-                        continue
-                    m_id = int(m_obj["id"])
-                    if m_id in seen_ids:
-                        continue
-                    seen_ids.add(m_id)
+                    seen_ids: set[int] = set()
+                    candidates: list[dict[str, Any]] = []
+                    for idx, sq_dist in zip(indices[0], distances[0]):
+                        if idx == -1:
+                            continue
+                        m_obj = self._metadata.get(str(idx))
+                        if not isinstance(m_obj, dict) or not m_obj.get("id") or not _has_valid_poster(m_obj):
+                            continue
+                        m_id = int(m_obj["id"])
+                        if m_id in seen_ids:
+                            continue
+                        seen_ids.add(m_id)
 
-                    l2_dist = float(np.sqrt(max(0.0, float(sq_dist))))
-                    movie_copy = dict(m_obj)
-                    movie_copy["match_score"] = self.distance_to_match_score(l2_dist)
-                    candidates.append({"movie": movie_copy, "distance": l2_dist})
-                    if len(candidates) >= k:
-                        break
-                return candidates
+                        l2_dist = float(np.sqrt(max(0.0, float(sq_dist))))
+                        movie_copy = dict(m_obj)
+                        movie_copy["match_score"] = self.distance_to_match_score(l2_dist)
+                        candidates.append({"movie": movie_copy, "distance": l2_dist})
+                        if len(candidates) >= k:
+                            break
+                    if candidates:
+                        return candidates
 
         # NumPy semantic vector search fallback when FAISS DLL is blocked
         with self._mutex:
             if self._numpy_matrix is None or not self._numpy_movies:
                 return self._lexical_fallback_search(vibe_prompt, k)
             dists = np.linalg.norm(self._numpy_matrix - q_vec[0], axis=1)
-            top_indices = np.argsort(dists)[:k]
-            return [
-                {
-                    "movie": {
-                        **dict(self._numpy_movies[int(idx)]),
-                        "match_score": self.distance_to_match_score(float(dists[int(idx)])),
-                    },
-                    "distance": float(dists[int(idx)]),
-                }
-                for idx in top_indices
-            ]
+            sorted_indices = np.argsort(dists)
+            candidates: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            for idx in sorted_indices:
+                m_obj = self._numpy_movies[int(idx)]
+                if not _has_valid_poster(m_obj):
+                    continue
+                m_id = int(m_obj["id"])
+                if m_id in seen_ids:
+                    continue
+                seen_ids.add(m_id)
+                l2_dist = float(dists[int(idx)])
+                candidates.append(
+                    {
+                        "movie": {
+                            **dict(m_obj),
+                            "match_score": self.distance_to_match_score(l2_dist),
+                        },
+                        "distance": l2_dist,
+                    }
+                )
+                if len(candidates) >= k:
+                    break
+            return candidates
 
     def score_live_movies(
         self, vibe_prompt: str, live_movies: list[dict[str, Any]]
@@ -319,18 +413,19 @@ class VectorStoreManager:
         return scored
 
     def append_movies_mutex(self, movies: list[dict[str, Any]]) -> int:
-        """Safely embed and persist unseen movies under INDEX_MUTEX when FAISS is active."""
-        if not self.is_faiss_active:
-            return 0
-
+        """Safely embed and persist unseen valid-poster movies into FAISS or NumPy/metadata store."""
         to_add: list[tuple[str, dict[str, Any], str]] = []
+        seen_batch: set[str] = set()
         with self._mutex:
             for movie_obj in movies:
                 if not isinstance(movie_obj, dict) or not movie_obj.get("id"):
                     continue
-                m_id_str = str(movie_obj["id"])
-                if m_id_str in self._known_ids:
+                if not _has_valid_poster(movie_obj):
                     continue
+                m_id_str = str(movie_obj["id"])
+                if m_id_str in self._known_ids or m_id_str in seen_batch:
+                    continue
+                seen_batch.add(m_id_str)
                 clean_obj = dict(movie_obj)
                 clean_obj.pop("vibe_reason", None)
                 clean_obj.pop("match_score", None)
@@ -340,21 +435,44 @@ class VectorStoreManager:
         if not to_add:
             return 0
 
-        docs = [item[2] for item in to_add]
-        vecs = _l2_normalize_rows(
-            np.asarray(self._model.encode(docs, convert_to_numpy=True), dtype="float32")
-        )
+        vecs: Optional[np.ndarray] = None
+        if self._model is not None:
+            docs = [item[2] for item in to_add]
+            vecs = _l2_normalize_rows(
+                np.asarray(self._model.encode(docs, convert_to_numpy=True), dtype="float32")
+            )
 
         added_count = 0
+        added_vecs: list[np.ndarray] = []
+        added_objs: list[dict[str, Any]] = []
         with self._mutex:
+            next_meta_idx = (
+                max((int(k) for k in self._metadata if str(k).isdigit()), default=-1) + 1
+            )
             for i, (m_id_str, clean_obj, _) in enumerate(to_add):
                 if m_id_str in self._known_ids:
                     continue
-                new_faiss_id = self._index.ntotal
-                self._index.add(vecs[i : i + 1])
-                self._metadata[str(new_faiss_id)] = clean_obj
+                if self.is_faiss_active and vecs is not None:
+                    new_idx = self._index.ntotal
+                    self._index.add(vecs[i : i + 1])
+                    self._metadata[str(new_idx)] = clean_obj
+                else:
+                    self._metadata[str(next_meta_idx)] = clean_obj
+                    next_meta_idx += 1
+                    added_objs.append(clean_obj)
+                    if vecs is not None:
+                        added_vecs.append(vecs[i : i + 1])
                 self._known_ids.add(m_id_str)
                 added_count += 1
+
+            if added_objs:
+                self._numpy_movies.extend(added_objs)
+                if added_vecs:
+                    stacked = np.vstack(added_vecs).astype("float32")
+                    if self._numpy_matrix is None:
+                        self._numpy_matrix = stacked
+                    else:
+                        self._numpy_matrix = np.vstack([self._numpy_matrix, stacked])
 
             if added_count > 0:
                 self._atomic_persist_unlocked()
@@ -362,16 +480,15 @@ class VectorStoreManager:
         return added_count
 
     def _atomic_persist_unlocked(self) -> None:
-        """Persist FAISS index and JSON metadata atomically (caller must hold _mutex)."""
-        if faiss is None or self._index is None:
-            return
+        """Persist metadata JSON (and FAISS index when active) atomically (caller holds _mutex)."""
         try:
-            idx_tmp = f"{self._settings.index_file}.tmp"
+            if faiss is not None and self._index is not None:
+                idx_tmp = f"{self._settings.index_file}.tmp"
+                faiss.write_index(self._index, idx_tmp)
+                os.replace(idx_tmp, self._settings.index_file)
             meta_tmp = f"{self._settings.metadata_file}.tmp"
-            faiss.write_index(self._index, idx_tmp)
             with open(meta_tmp, "w", encoding="utf-8") as f:
                 json.dump(self._metadata, f, indent=2)
-            os.replace(idx_tmp, self._settings.index_file)
             os.replace(meta_tmp, self._settings.metadata_file)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to persist vector metadata: %r", exc)

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuthGateModal } from "../components/AuthGateModal";
 import { HeroVibeStage } from "../components/HeroVibeStage";
+import { MotionReveal } from "../components/MotionReveal";
 import { MovieCard } from "../components/MovieCard";
 import { MovieDetailModal } from "../components/MovieDetailModal";
 import { Navbar } from "../components/Navbar";
@@ -15,12 +16,14 @@ import {
   deleteUserHistoryItem,
   discoverMovies,
   fetchMovieDetail,
-  fetchTrendingMovies,
+  fetchTrendingFeed,
   fetchUserMemory,
+  refreshAuthSession,
   removeUserFavorite,
   saveUserFavorite,
   updateUserPreference,
 } from "../lib/api";
+import { curateMovieFeed } from "../lib/curate";
 import {
   INDUSTRY_OPTIONS,
   LANGUAGE_OPTIONS,
@@ -53,13 +56,62 @@ export default function HomePage() {
   const [targetEmbedUrl, setTargetEmbedUrl] = useState<string | null>(null);
   const [targetVideoId, setTargetVideoId] = useState<string | null>(null);
   const [lastQuery, setLastQuery] = useState("");
-  const [pipelineSteps, setPipelineSteps] = useState<string[]>([]);
+  const [lastSearchMode, setLastSearchMode] = useState<SearchMode>("vibe");
 
   const [isLoadingGrid, setIsLoadingGrid] = useState(true);
   const [isSearching, setIsSearching] = useState(false);
+  const [isResultsInView, setIsResultsInView] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
+  const userScrolledDuringSearchRef = useRef(false);
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const reservePoolRef = useRef<MovieItem[]>([]);
+  const failedPosterIdsRef = useRef<Set<number>>(new Set());
+  const displayLimitRef = useRef<number>(20);
+
+  const applyPoolWithReserve = useCallback(
+    (pool: MovieItem[], targetCount: number) => {
+      const cleanPool = pool.filter(
+        (m) => !failedPosterIdsRef.current.has(m.id)
+      );
+      displayLimitRef.current = targetCount;
+      reservePoolRef.current = cleanPool.slice(targetCount);
+      setMovies(cleanPool.slice(0, targetCount));
+    },
+    []
+  );
+
+  const handlePosterError = useCallback((failedId: number) => {
+    failedPosterIdsRef.current.add(failedId);
+    setMovies((prev) => {
+      const remaining = prev.filter((m) => m.id !== failedId);
+      if (remaining.length === prev.length) {
+        return prev;
+      }
+      const visibleIds = new Set(remaining.map((m) => m.id));
+      const nextReserve: MovieItem[] = [];
+      const promoted: MovieItem[] = [];
+      for (const candidate of reservePoolRef.current) {
+        if (
+          failedPosterIdsRef.current.has(candidate.id) ||
+          visibleIds.has(candidate.id)
+        ) {
+          continue;
+        }
+        if (remaining.length + promoted.length < displayLimitRef.current) {
+          promoted.push(candidate);
+          visibleIds.add(candidate.id);
+        } else {
+          nextReserve.push(candidate);
+        }
+      }
+      reservePoolRef.current = nextReserve;
+      return [...remaining, ...promoted];
+    });
+  }, []);
 
   // Modals & Drawers
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -111,10 +163,20 @@ export default function HomePage() {
         const mem = await fetchUserMemory(activeUser);
         setMemory(mem);
       } catch (err) {
-        if (
-          err instanceof Error &&
-          err.message.toLowerCase().includes("expired")
-        ) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : "";
+        if (msg.includes("expired") || msg.includes("unauthorized") || msg.includes("401")) {
+          if (activeUser.refreshToken) {
+            try {
+              const refreshed = await refreshAuthSession(activeUser.refreshToken);
+              setUser(refreshed);
+              localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(refreshed));
+              const mem = await fetchUserMemory(refreshed);
+              setMemory(mem);
+              return;
+            } catch {
+              // Refresh failed — fall through to clean sign-out
+            }
+          }
           handleLogout();
         }
       }
@@ -140,9 +202,9 @@ export default function HomePage() {
       }
 
       try {
-        const trending = await fetchTrendingMovies("All Languages");
+        const trending = await fetchTrendingFeed("All Languages", 28);
         if (!cancelled) {
-          setMovies(trending);
+          applyPoolWithReserve(trending, 20);
         }
       } catch (err) {
         if (!cancelled) {
@@ -160,7 +222,7 @@ export default function HomePage() {
     return () => {
       cancelled = true;
     };
-  }, [syncMemory]);
+  }, [syncMemory, applyPoolWithReserve]);
 
   const handleAuthenticated = useCallback(
     (authUser: AuthUser) => {
@@ -176,12 +238,48 @@ export default function HomePage() {
     [syncMemory, showToast]
   );
 
+  const scrollToResults = useCallback(() => {
+    const el = resultsRef.current;
+    if (!el || typeof window === "undefined") return;
+    const prefersReduced = window.matchMedia(
+      "(prefers-reduced-motion: reduce)"
+    ).matches;
+    el.scrollIntoView({
+      behavior: prefersReduced ? "auto" : "smooth",
+      block: "start",
+    });
+  }, []);
+
+  useEffect(() => {
+    const el = resultsRef.current;
+    if (!el) return;
+
+    if (typeof IntersectionObserver === "undefined") {
+      const id = requestAnimationFrame(() => setIsResultsInView(true));
+      return () => cancelAnimationFrame(id);
+    }
+
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        setIsResultsInView(entry.isIntersecting);
+      },
+      {
+        root: null,
+        rootMargin: "-64px 0px -8% 0px",
+        threshold: 0,
+      }
+    );
+
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   const executeSearch = useCallback(
     async (overrideQuery?: string, overrideMode?: SearchMode) => {
       const activeQuery = (overrideQuery ?? query).trim();
       const activeMode = overrideMode ?? mode;
       if (!user) {
-        openAuthModal("explore AI vibe recommendations");
+        openAuthModal("explore vibe recommendations");
         return;
       }
       if (!activeQuery) {
@@ -189,42 +287,145 @@ export default function HomePage() {
         return;
       }
 
+      searchAbortRef.current?.abort();
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+
       setErrorBanner(null);
+      setStatusNotice(null);
+      failedPosterIdsRef.current.clear();
       setIsSearching(true);
       setIsLoadingGrid(true);
       setLastQuery(activeQuery);
+      setLastSearchMode(activeMode);
+      setTargetMovie(null);
+      setTargetTrailerUrl(null);
+      setTargetEmbedUrl(null);
+      setTargetVideoId(null);
+
+      userScrolledDuringSearchRef.current = false;
+      const markUserScrolled = () => {
+        userScrolledDuringSearchRef.current = true;
+      };
+      if (typeof window !== "undefined") {
+        window.addEventListener("wheel", markUserScrolled, {
+          passive: true,
+          once: true,
+        });
+        window.addEventListener("touchmove", markUserScrolled, {
+          passive: true,
+          once: true,
+        });
+        requestAnimationFrame(() => {
+          scrollToResults();
+        });
+      }
 
       try {
         const [discoverRes] = await Promise.all([
-          discoverMovies({
-            query: activeQuery,
-            mode: activeMode,
-            language,
-            industry,
-            vibe_preference: memory.vibe_preference,
-            limit: 12,
-          }),
+          discoverMovies(
+            {
+              query: activeQuery,
+              mode: activeMode,
+              language,
+              industry,
+              vibe_preference: memory.vibe_preference,
+              limit: 28,
+            },
+            { signal: controller.signal, timeoutMs: 25000, user }
+          ),
           addUserHistory(user, activeQuery, activeMode)
             .then((updated) => setMemory(updated))
             .catch(() => undefined),
         ]);
 
+        if (searchAbortRef.current !== controller || controller.signal.aborted) {
+          return;
+        }
+
         setTargetMovie(discoverRes.target_movie);
         setTargetTrailerUrl(discoverRes.target_trailer_url);
         setTargetEmbedUrl(discoverRes.target_embed_url);
         setTargetVideoId(discoverRes.target_video_id);
-        setMovies(discoverRes.recommendations);
-        setPipelineSteps(discoverRes.pipeline_steps);
+        const excludedTargetId = discoverRes.target_movie?.id;
+        const excludedTargetTitle = discoverRes.target_movie?.title
+          ?.trim()
+          .toLowerCase();
+        const dedupedRecs = discoverRes.recommendations.filter((rec) => {
+          if (excludedTargetId && rec.id === excludedTargetId) return false;
+          if (
+            excludedTargetTitle &&
+            rec.title.trim().toLowerCase() === excludedTargetTitle &&
+            rec.year === discoverRes.target_movie?.year
+          ) {
+            return false;
+          }
+          return true;
+        });
+        const curatedPool = curateMovieFeed(dedupedRecs, {
+          limit: 28,
+          isUserSearch: true,
+          query: activeQuery,
+          pinnedTitleQuery:
+            activeMode === "title" && !discoverRes.target_movie
+              ? activeQuery
+              : undefined,
+        });
+        applyPoolWithReserve(curatedPool, 20);
+        if (discoverRes.status_note) {
+          if (curatedPool.length > 0) {
+            setStatusNotice(discoverRes.status_note);
+          } else {
+            setErrorBanner(discoverRes.status_note);
+          }
+        }
       } catch (err) {
+        if (
+          controller.signal.aborted &&
+          err instanceof Error &&
+          err.name === "AbortError"
+        ) {
+          return;
+        }
         setErrorBanner(
           err instanceof Error ? err.message : "Discovery search failed."
         );
       } finally {
-        setIsSearching(false);
-        setIsLoadingGrid(false);
+        if (typeof window !== "undefined") {
+          window.removeEventListener("wheel", markUserScrolled);
+          window.removeEventListener("touchmove", markUserScrolled);
+        }
+        if (searchAbortRef.current === controller) {
+          searchAbortRef.current = null;
+          setIsSearching(false);
+          setIsLoadingGrid(false);
+          if (
+            typeof window !== "undefined" &&
+            !userScrolledDuringSearchRef.current
+          ) {
+            requestAnimationFrame(() => {
+              const el = resultsRef.current;
+              if (!el) return;
+              const rect = el.getBoundingClientRect();
+              if (rect.top > window.innerHeight * 0.35 || rect.top < 0) {
+                scrollToResults();
+              }
+            });
+          }
+        }
       }
     },
-    [query, user, mode, language, industry, memory.vibe_preference, openAuthModal]
+    [
+      query,
+      user,
+      mode,
+      language,
+      industry,
+      memory.vibe_preference,
+      openAuthModal,
+      scrollToResults,
+      applyPoolWithReserve,
+    ]
   );
 
   const loadMovieIntoDetailCache = useCallback(
@@ -232,7 +433,7 @@ export default function HomePage() {
       if (detailCache[movie.id]) return;
       setDetailLoading(true);
       try {
-        const data = await fetchMovieDetail(movie.id, language, industry);
+        const data = await fetchMovieDetail(movie.id, language, industry, user);
         setDetailCache((prev) => ({ ...prev, [movie.id]: data }));
       } catch (err) {
         setErrorBanner(
@@ -242,7 +443,7 @@ export default function HomePage() {
         setDetailLoading(false);
       }
     },
-    [detailCache, language, industry]
+    [detailCache, language, industry, user]
   );
 
   const handleOpenFromGrid = useCallback(
@@ -279,6 +480,35 @@ export default function HomePage() {
     setMovieHistoryStack([]);
   }, []);
 
+  const handleResetHome = useCallback(async () => {
+    setQuery("");
+    setMode("vibe");
+    setLanguage(LANGUAGE_OPTIONS[0]);
+    setIndustry(INDUSTRY_OPTIONS[0]);
+    setTargetMovie(null);
+    setTargetTrailerUrl(null);
+    setTargetEmbedUrl(null);
+    setTargetVideoId(null);
+    setLastQuery("");
+    setErrorBanner(null);
+    setStatusNotice(null);
+    failedPosterIdsRef.current.clear();
+    setMovieHistoryStack([]);
+    setIsLoadingGrid(true);
+    try {
+      const trending = await fetchTrendingFeed("All Languages", 28);
+      applyPoolWithReserve(trending, 20);
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : "Could not reach VibeVisualizer backend."
+      );
+    } finally {
+      setIsLoadingGrid(false);
+    }
+  }, [applyPoolWithReserve]);
+
   const handleToggleSave = useCallback(
     async (movie: MovieItem) => {
       if (!user) {
@@ -294,7 +524,7 @@ export default function HomePage() {
         showToast(
           alreadySaved
             ? `Removed "${movie.title}" from Vibe Memory`
-            : `❤️ Saved "${movie.title}" to Vibe Memory`
+            : `🤍 Saved "${movie.title}" to Vibe Memory`
         );
       } catch (err) {
         setErrorBanner(
@@ -314,11 +544,12 @@ export default function HomePage() {
     : null;
 
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-screen flex-col overflow-x-clip">
       <Navbar
         user={user}
         favoritesCount={memory.favorites.length}
         historyCount={memory.history.length}
+        onResetHome={() => void handleResetHome()}
         onOpenAuth={openAuthModal}
         onLogout={handleLogout}
         onOpenMemory={(tab = "favorites") => {
@@ -330,34 +561,42 @@ export default function HomePage() {
       {toastMsg && (
         <div
           role="status"
-          className="fixed bottom-6 right-6 z-50 rounded-2xl border border-indigo-400/40 bg-[#131520]/95 px-4 py-3 text-sm font-semibold text-white shadow-[0_10px_35px_rgba(99,102,241,0.35)] backdrop-blur-md"
+          className="fixed bottom-6 right-6 z-50 rounded-2xl border border-white/20 bg-[#111114]/95 px-4 py-3 text-sm font-semibold text-[#f8fafc] shadow-2xl backdrop-blur-md"
         >
           {toastMsg}
         </div>
       )}
 
-      <main className="mx-auto w-full max-w-7xl flex-1 px-4 pb-16 sm:px-8">
+      <main className="mx-auto w-full max-w-[1440px] flex-1 overflow-x-hidden px-3 pb-16 sm:px-6 lg:px-8">
         <HeroVibeStage
           query={query}
           mode={mode}
           language={language}
           industry={industry}
           isSearching={isSearching}
-          pipelineSteps={pipelineSteps}
           onQueryChange={setQuery}
           onModeChange={setMode}
           onLanguageChange={setLanguage}
           onIndustryChange={setIndustry}
-          onSubmitSearch={(q) => executeSearch(q)}
+          onSubmitSearch={(q, m) => executeSearch(q, m)}
         />
 
         {errorBanner && (
-          <div className="mx-auto mt-6 max-w-4xl rounded-2xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+          <div className="mx-auto mt-6 max-w-4xl rounded-2xl border border-[#ef4444]/40 bg-[#ef4444]/10 px-4 py-3 text-sm text-red-200">
             ⚠️ {errorBanner}
           </div>
         )}
 
-        <div className="mt-10">
+        <div
+          id="results"
+          ref={resultsRef}
+          className="mt-4 scroll-mt-20 pt-2 sm:mt-6 sm:pt-4"
+        >
+          {statusNotice && !errorBanner && (
+            <div className="mb-5 rounded-2xl border border-white/10 bg-white/[0.04] px-4 py-3 text-xs text-zinc-300 backdrop-blur-md sm:text-sm">
+              {statusNotice}
+            </div>
+          )}
           {targetMovie && (
             <TargetHeroBanner
               movie={targetMovie}
@@ -369,19 +608,47 @@ export default function HomePage() {
             />
           )}
 
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-xl font-extrabold text-white sm:text-2xl">
-              {targetMovie
-                ? `🍿 Movies Matching Vibe of '${targetMovie.title}'`
-                : lastQuery
-                  ? `🍿 Vibe Matches for '${lastQuery}'`
-                  : "🔥 Trending & Vibe-Matched Cinema"}
-            </h2>
-            <span className="text-xs text-slate-400">
-              {user
-                ? `${movies.length} films curated`
-                : "Guest Preview • Click Details or Save to unlock"}
-            </span>
+          <div
+            aria-hidden={!isResultsInView}
+            className={`mb-6 flex flex-wrap items-center justify-between gap-3 transition-all duration-200 sm:mb-8 ${
+              isResultsInView
+                ? "translate-y-0 opacity-100"
+                : "pointer-events-none -translate-y-1 opacity-0"
+            }`}
+          >
+            <div className="min-w-0">
+              <h2 className="text-xl font-semibold tracking-tight text-zinc-100 sm:text-2xl">
+                {targetMovie
+                  ? `Films Matching '${targetMovie.title}'`
+                  : lastQuery
+                    ? `Curated for '${lastQuery}'`
+                    : "Trending Now"}
+              </h2>
+              {(targetMovie || lastQuery) && (
+                <p className="mt-1 text-xs text-zinc-400">
+                  {isSearching
+                    ? "Finding matching cinema..."
+                    : `${lastSearchMode === "title" ? "Title matches" : "Vibe search"}${
+                        language !== LANGUAGE_OPTIONS[0] ? ` · ${language}` : ""
+                      }${
+                        industry !== INDUSTRY_OPTIONS[0]
+                          ? ` · ${industry.replace(/^[^\w]+/, "").trim()}`
+                          : ""
+                      }`}
+                </p>
+              )}
+            </div>
+
+            {(targetMovie || lastQuery) && (
+              <button
+                type="button"
+                tabIndex={isResultsInView ? 0 : -1}
+                onClick={() => void handleResetHome()}
+                className="shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-white/20 hover:bg-white/[0.09] hover:text-white"
+              >
+                Reset feed
+              </button>
+            )}
           </div>
 
           {isLoadingGrid ? (
@@ -389,24 +656,33 @@ export default function HomePage() {
               {Array.from({ length: 8 }).map((_, idx) => (
                 <div
                   key={idx}
-                  className="h-[440px] animate-pulse rounded-2xl border border-white/10 bg-[#131520]/80"
+                  className="h-[440px] animate-pulse rounded-2xl border border-white/[0.09] bg-[#111114]/80"
                 />
               ))}
             </div>
           ) : movies.length > 0 ? (
             <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
-              {movies.map((movie) => (
-                <MovieCard
-                  key={movie.id}
-                  movie={movie}
-                  isSaved={savedIds.has(movie.id)}
-                  onOpenDetails={handleOpenFromGrid}
-                  onToggleSave={handleToggleSave}
-                />
+              {movies.map((movie, idx) => (
+                <MotionReveal
+                  key={`${lastQuery || "trending"}-${movie.id}`}
+                  viewport={!lastQuery && !targetMovie}
+                  delay={Math.min(idx, 7) * 0.05}
+                  y={16}
+                  className="h-full"
+                >
+                  <MovieCard
+                    movie={movie}
+                    isSaved={savedIds.has(movie.id)}
+                    showMatchBadge={Boolean(targetMovie || lastQuery)}
+                    onOpenDetails={handleOpenFromGrid}
+                    onToggleSave={handleToggleSave}
+                    onPosterError={handlePosterError}
+                  />
+                </MotionReveal>
               ))}
             </div>
           ) : (
-            <div className="rounded-2xl border border-white/10 bg-[#131520] p-10 text-center text-sm text-slate-400">
+            <div className="rounded-2xl border border-white/[0.09] bg-[#111114]/80 p-10 text-center text-sm text-[#a1a1aa] backdrop-blur-md">
               No movies matched those exact criteria. Try broadening your
               language or region filter!
             </div>
