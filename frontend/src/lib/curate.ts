@@ -259,16 +259,27 @@ export function curateMovieFeed(
     curated = [...curated, ...relaxedExtras];
   }
 
-  // Last-resort safety fallback: never hide valid rated search results
-  if (isUserSearch && curated.length < remainingLimit) {
+  // Last-resort safety fallback: never hide valid-poster items into an empty feed
+  if (curated.length < remainingLimit) {
     const curatedIds = new Set(curated.map((m) => m.id));
-    const fallbackExtras = remainingPool.filter(
+    const preferredExtras = remainingPool.filter(
       (m) =>
         !curatedIds.has(m.id) &&
         hasValidPosterUrl(m.poster) &&
-        m.rating >= 0
+        m.rating >= 0 &&
+        (allowFamilyOrNovelty ||
+          (!NOVELTY_TITLE_PATTERN.test(m.title) &&
+            !FAMILY_GENRE_PATTERN.test(m.genres || "")))
     );
-    curated = [...curated, ...fallbackExtras];
+    curated = [...curated, ...preferredExtras];
+
+    if (isUserSearch && curated.length < remainingLimit) {
+      const nextIds = new Set(curated.map((m) => m.id));
+      const anyValidExtras = remainingPool.filter(
+        (m) => !nextIds.has(m.id) && hasValidPosterUrl(m.poster) && m.rating >= 0
+      );
+      curated = [...curated, ...anyValidExtras];
+    }
   }
 
   if (!isUserSearch && !preserveOrder) {

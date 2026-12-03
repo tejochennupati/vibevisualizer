@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import random
 import re
 import threading
 import time
@@ -110,7 +111,7 @@ async def lifespan(app: FastAPI):
     # Endpoint-level TTL caches for 1K–10K+ concurrency protection
     app.state.discover_cache = TTLCache(maxsize=2048, ttl=900)  # 15 min
     app.state.detail_cache = TTLCache(maxsize=2048, ttl=86400)  # 24 hr
-    app.state.trending_cache = TTLCache(maxsize=32, ttl=3600)  # 1 hr
+    app.state.trending_cache = TTLCache(maxsize=32, ttl=300)  # 5 min curated pool cache
     # Sliding-window quota/abuse guards
     app.state.discover_limiter = _SlidingWindowRateLimiter(max_requests=25, window_seconds=60)
     app.state.detail_limiter = _SlidingWindowRateLimiter(max_requests=35, window_seconds=60)
@@ -177,8 +178,10 @@ async def _resolve_optional_uid(request: Request) -> Optional[str]:
     fb: FirebaseService = app.state.firebase_service
     try:
         verified = await fb.verify_user_token(uid, token)
-        return verified.get("localId") or uid
-    except HTTPException:
+        if isinstance(verified, dict):
+            return str(verified.get("localId") or uid)
+        return str(verified or uid)
+    except Exception:
         return None
 
 
@@ -219,14 +222,48 @@ async def health_check():
     }
 
 
+def _rotate_trending_pool(
+    pool: list[dict[str, Any]],
+    seed: Optional[str] = None,
+    limit: int = 32,
+) -> list[dict[str, Any]]:
+    """Apply Reels-style tiered weighted rotation so recent hits lead while order stays dynamic."""
+    if len(pool) <= 1:
+        return [dict(m) for m in pool[:limit]]
+
+    rng = random.Random(f"{seed}:{time.time_ns()}") if seed else random.Random()
+    spotlight = [dict(m) for m in pool[:8]]
+    rising = [dict(m) for m in pool[8:22]]
+    discovery = [dict(m) for m in pool[22:48]]
+
+    # Weighted spotlight shuffle keeps top recent trending titles near the front
+    spotlight_scored = [
+        (idx + rng.uniform(-3.5, 3.5), item) for idx, item in enumerate(spotlight)
+    ]
+    spotlight_scored.sort(key=lambda pair: pair[0])
+    spotlight_rotated = [item for _, item in spotlight_scored]
+
+    rng.shuffle(rising)
+    rng.shuffle(discovery)
+
+    # Blend 2 rising titles into the upper rows so first screen refreshes noticeably
+    promoted = rising[:2]
+    rest_rising = rising[2:]
+    combined = spotlight_rotated[:3] + promoted + spotlight_rotated[3:] + rest_rising + discovery
+    return _dedupe_movies(combined)[:limit]
+
+
 @app.get("/api/trending", response_model=list[MovieItem])
-async def get_trending(language: str = Query(default="All Languages")):
-    """Public guest endpoint returning fresh, actively trending movies (1h TTLCache + recent catalog fallback)."""
+async def get_trending(
+    language: str = Query(default="All Languages"),
+    seed: Optional[str] = Query(default=None),
+):
+    """Public guest endpoint returning fresh, dynamically rotated recent trending movies."""
     cache: TTLCache[str, list[dict[str, Any]]] = app.state.trending_cache
     cache_key = f"trending:{language}"
-    cached = cache.get(cache_key)
-    if cached is not None:
-        return cached
+    pool = cache.get(cache_key)
+    if pool is not None:
+        return _rotate_trending_pool(pool, seed=seed, limit=32)
 
     tmdb: TMDBService = app.state.tmdb_service
     vs: VectorStoreManager = app.state.vector_store
@@ -255,7 +292,7 @@ async def get_trending(language: str = Query(default="All Languages")):
     movies = await tmdb.filter_valid_posters(await tmdb.fetch_trending(language))
     clean_trending = [m for m in movies if _is_clean_trending(m, min_year=current_year - 1)]
 
-    if len(clean_trending) < 28:
+    if len(clean_trending) < 36:
         catalog_pool = vs.get_popular_movies(limit=300, language=language)
         recent_catalog = [
             m for m in catalog_pool if _is_clean_trending(m, min_year=current_year - 1)
@@ -267,7 +304,7 @@ async def get_trending(language: str = Query(default="All Languages")):
             ),
             reverse=True,
         )
-        if len(recent_catalog) < 28:
+        if len(recent_catalog) < 36:
             broader_recent = [
                 m
                 for m in catalog_pool
@@ -282,16 +319,38 @@ async def get_trending(language: str = Query(default="All Languages")):
                 reverse=True,
             )
             recent_catalog.extend(broader_recent)
-        valid_fallback = await tmdb.filter_valid_posters(recent_catalog[:44])
+        valid_fallback = await tmdb.filter_valid_posters(recent_catalog[:56])
         clean_trending = _dedupe_movies(clean_trending + valid_fallback)
 
-    clean_trending = clean_trending[:32]
-    for m in clean_trending:
+    if len(clean_trending) < 24:
+        broader_pool = vs.get_popular_movies(limit=300, language=language)
+        if len(broader_pool) < 24 and language != "All Languages":
+            broader_pool = _dedupe_movies(
+                broader_pool + vs.get_popular_movies(limit=300, language="All Languages")
+            )
+        older_clean = [
+            m
+            for m in broader_pool
+            if _is_clean_trending(m, min_year=0)
+        ]
+        older_clean.sort(
+            key=lambda m: (
+                int(str(m.get("year") or "0")) if str(m.get("year") or "").isdigit() else 0,
+                float(m.get("popularity") or 0.0),
+            ),
+            reverse=True,
+        )
+        supplements = await tmdb.filter_valid_posters(older_clean[:48])
+        clean_trending = _dedupe_movies(clean_trending + supplements)
+
+    clean_pool = clean_trending[:48]
+    for m in clean_pool:
         if not m.get("vibe_reason"):
             m["vibe_reason"] = str(m.get("overview") or "").strip()
 
-    cache[cache_key] = clean_trending
-    return clean_trending
+    if clean_pool:
+        cache[cache_key] = clean_pool
+    return _rotate_trending_pool(clean_pool, seed=seed, limit=32)
 
 
 @app.post("/api/discover", response_model=DiscoverResponse)

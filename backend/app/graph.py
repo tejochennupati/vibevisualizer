@@ -10,7 +10,13 @@ logger = logging.getLogger(__name__)
 
 import httpx
 from groq import AsyncGroq
-from langgraph.graph import END, StateGraph
+
+try:
+    from langgraph.graph import END, StateGraph
+except (ImportError, OSError) as exc:
+    END = "__end__"  # type: ignore
+    StateGraph = None  # type: ignore
+    logger.warning("LangGraph StateGraph unavailable (%s). Using native async graph runner.", exc)
 
 from .config import Settings
 from .retrieval import VectorStoreManager
@@ -993,29 +999,69 @@ def build_discover_graph(
                 "status_note": note,
             }
 
+        if not final_recs and state["mode"] == "vibe":
+            allow_family = bool(_FAMILY_QUERY_PATTERN.search(state.get("query", "")))
+            fallback_pool = await tmdb_service.filter_valid_posters(
+                vector_store.get_popular_movies(limit=state["limit"] + 16, language=lang)
+            )
+            if not allow_family:
+                fallback_pool = [
+                    m for m in fallback_pool
+                    if not _NOVELTY_BACKFILL_PATTERN.search(str(m.get("title") or ""))
+                ]
+            final_recs = fallback_pool[: state["limit"]]
+            for m in final_recs:
+                if not m.get("vibe_reason"):
+                    m["vibe_reason"] = m.get("overview", "")
+            note = state.get("status_note") or (
+                "Broadened matches from the VibeVisualizer catalog to match your request."
+                if final_recs
+                else None
+            )
+            return {
+                "recommendations": final_recs,
+                "pipeline_steps": steps,
+                "status_note": note,
+            }
+
         return {
             "recommendations": final_recs,
             "pipeline_steps": steps,
             "status_note": state.get("status_note"),
         }
 
-    graph = StateGraph(AgentState)
-    graph.add_node("router", router_node)
-    graph.add_node("parallel_retrieve", parallel_retrieve_node)
-    graph.add_node("web_fallback", web_fallback_node)
-    graph.add_node("reasoning", reasoning_node)
+    if StateGraph is not None:
+        graph = StateGraph(AgentState)
+        graph.add_node("router", router_node)
+        graph.add_node("parallel_retrieve", parallel_retrieve_node)
+        graph.add_node("web_fallback", web_fallback_node)
+        graph.add_node("reasoning", reasoning_node)
 
-    graph.set_entry_point("router")
-    graph.add_edge("router", "parallel_retrieve")
-    graph.add_conditional_edges(
-        "parallel_retrieve",
-        critic_edge,
-        {"web_fallback": "web_fallback", "reasoning": "reasoning"},
-    )
-    graph.add_edge("web_fallback", "reasoning")
-    graph.add_edge("reasoning", END)
+        graph.set_entry_point("router")
+        graph.add_edge("router", "parallel_retrieve")
+        graph.add_conditional_edges(
+            "parallel_retrieve",
+            critic_edge,
+            {"web_fallback": "web_fallback", "reasoning": "reasoning"},
+        )
+        graph.add_edge("web_fallback", "reasoning")
+        graph.add_edge("reasoning", END)
 
-    return graph.compile()
+        return graph.compile()
+
+    class _NativeDiscoverGraph:
+        """Async fallback executing the identical router -> retrieve -> critic -> fallback -> reasoning flow."""
+
+        async def ainvoke(self, initial_state: dict[str, Any]) -> dict[str, Any]:
+            state: dict[str, Any] = dict(initial_state)
+            state.update(await router_node(state))  # type: ignore[arg-type]
+            state.update(await parallel_retrieve_node(state))  # type: ignore[arg-type]
+            if critic_edge(state) == "web_fallback":  # type: ignore[arg-type]
+                state.update(await web_fallback_node(state))  # type: ignore[arg-type]
+            state.update(await reasoning_node(state))  # type: ignore[arg-type]
+            return state
+
+    return _NativeDiscoverGraph()
 
 
 def _parse_recommendations_json(raw_text: str) -> list[dict[str, Any]]:

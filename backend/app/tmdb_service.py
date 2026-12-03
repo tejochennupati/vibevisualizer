@@ -95,8 +95,8 @@ class TMDBService:
         self._movie_cache: TTLCache[str, dict[str, Any]] = TTLCache(maxsize=2048, ttl=86400)
         self._trailer_cache: TTLCache[str, dict[str, Optional[str]]] = TTLCache(maxsize=2048, ttl=86400)
         self._recs_cache: TTLCache[str, list[dict[str, Any]]] = TTLCache(maxsize=1024, ttl=86400)
-        self._trending_cache: TTLCache[str, list[dict[str, Any]]] = TTLCache(maxsize=32, ttl=3600)
-        self._now_playing_cache: TTLCache[str, list[dict[str, Any]]] = TTLCache(maxsize=4, ttl=1800)
+        self._trending_cache: TTLCache[str, list[dict[str, Any]]] = TTLCache(maxsize=32, ttl=600)
+        self._now_playing_cache: TTLCache[str, list[dict[str, Any]]] = TTLCache(maxsize=4, ttl=600)
         self._poster_valid_cache: TTLCache[str, bool] = TTLCache(maxsize=4096, ttl=86400)
         self.last_error: Optional[str] = None
         self._network_offline_until: float = 0.0
@@ -777,7 +777,12 @@ class TMDBService:
         seen_ids: set[int] = set()
         current_year = datetime.now(timezone.utc).year
         try:
-            res_trend, res_now = await asyncio.gather(
+            res_day, res_week, res_now, res_now_p2 = await asyncio.gather(
+                self._client.get(
+                    f"{self._settings.tmdb_base_url}/trending/movie/day",
+                    params={"api_key": self._settings.tmdb_api_key},
+                    timeout=3.5,
+                ),
                 self._client.get(
                     f"{self._settings.tmdb_base_url}/trending/movie/week",
                     params={"api_key": self._settings.tmdb_api_key},
@@ -785,20 +790,24 @@ class TMDBService:
                 ),
                 self._client.get(
                     f"{self._settings.tmdb_base_url}/movie/now_playing",
-                    params={"api_key": self._settings.tmdb_api_key},
+                    params={"api_key": self._settings.tmdb_api_key, "page": 1},
+                    timeout=3.5,
+                ),
+                self._client.get(
+                    f"{self._settings.tmdb_base_url}/movie/now_playing",
+                    params={"api_key": self._settings.tmdb_api_key, "page": 2},
                     timeout=3.5,
                 ),
                 return_exceptions=True,
             )
             raw_items: list[dict[str, Any]] = []
-            if isinstance(res_trend, httpx.Response) and res_trend.status_code == 200:
-                self._clear_offline()
-                raw_items.extend(res_trend.json().get("results", []))
-            if isinstance(res_now, httpx.Response) and res_now.status_code == 200:
-                self._clear_offline()
-                raw_items.extend(res_now.json().get("results", []))
-            if not raw_items and (
-                isinstance(res_trend, (httpx.ConnectError, httpx.RequestError, httpx.TimeoutException))
+            for res_item in (res_day, res_week, res_now, res_now_p2):
+                if isinstance(res_item, httpx.Response) and res_item.status_code == 200:
+                    self._clear_offline()
+                    raw_items.extend(res_item.json().get("results", []))
+            if not raw_items and all(
+                isinstance(r, (httpx.ConnectError, httpx.RequestError, httpx.TimeoutException))
+                for r in (res_day, res_week, res_now)
             ):
                 self._mark_offline()
                 return []

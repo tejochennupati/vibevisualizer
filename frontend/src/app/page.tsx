@@ -15,9 +15,11 @@ import {
   clearUserHistory,
   deleteUserHistoryItem,
   discoverMovies,
+  fetchLocalCatalogFallback,
   fetchMovieDetail,
-  fetchTrendingFeed,
+  fetchTrendingFeedWithFallback,
   fetchUserMemory,
+  isBackendConnectionError,
   refreshAuthSession,
   removeUserFavorite,
   saveUserFavorite,
@@ -202,7 +204,8 @@ export default function HomePage() {
       }
 
       try {
-        const trending = await fetchTrendingFeed("All Languages", 28);
+        const { movies: trending } =
+          await fetchTrendingFeedWithFallback("All Languages", 28);
         if (!cancelled) {
           applyPoolWithReserve(trending, 20);
         }
@@ -283,7 +286,20 @@ export default function HomePage() {
         return;
       }
       if (!activeQuery) {
-        setErrorBanner("Please enter a mood description or movie title first.");
+        setStatusNotice("Please enter a mood description or movie title first.");
+        return;
+      }
+      const alnumOnly = activeQuery.replace(/[^\p{L}\p{N}]/gu, "");
+      if (!alnumOnly) {
+        setStatusNotice(
+          "Try entering a movie title or mood keywords like 'dark sci-fi noir' or 'KGF'."
+        );
+        return;
+      }
+      if (activeMode === "vibe" && alnumOnly.length < 2) {
+        setStatusNotice(
+          "Please enter at least 2 characters for vibe search, or click a mood pill above."
+        );
         return;
       }
 
@@ -332,7 +348,7 @@ export default function HomePage() {
               vibe_preference: memory.vibe_preference,
               limit: 28,
             },
-            { signal: controller.signal, timeoutMs: 25000, user }
+            { signal: controller.signal, timeoutMs: 35000, user }
           ),
           addUserHistory(user, activeQuery, activeMode)
             .then((updated) => setMemory(updated))
@@ -387,6 +403,24 @@ export default function HomePage() {
         ) {
           return;
         }
+        if (isBackendConnectionError(err)) {
+          const fallbackItems = await fetchLocalCatalogFallback({
+            language,
+            query: activeQuery,
+            mode: activeMode,
+            limit: 28,
+          });
+          const curatedFallback = curateMovieFeed(fallbackItems, {
+            limit: 28,
+            isUserSearch: true,
+            query: activeQuery,
+            pinnedTitleQuery: activeMode === "title" ? activeQuery : undefined,
+          });
+          if (curatedFallback.length > 0) {
+            applyPoolWithReserve(curatedFallback, 20);
+            return;
+          }
+        }
         setErrorBanner(
           err instanceof Error ? err.message : "Discovery search failed."
         );
@@ -436,14 +470,30 @@ export default function HomePage() {
         const data = await fetchMovieDetail(movie.id, language, industry, user);
         setDetailCache((prev) => ({ ...prev, [movie.id]: data }));
       } catch (err) {
-        setErrorBanner(
-          err instanceof Error ? err.message : "Failed to load movie details."
-        );
+        if (isBackendConnectionError(err)) {
+          const fallbackSimilar = movies
+            .filter((m) => m.id !== movie.id)
+            .slice(0, 4);
+          setDetailCache((prev) => ({
+            ...prev,
+            [movie.id]: {
+              movie,
+              trailer_url: null,
+              youtube_embed_url: null,
+              video_id: null,
+              similar_movies: fallbackSimilar,
+            },
+          }));
+        } else {
+          setErrorBanner(
+            err instanceof Error ? err.message : "Failed to load movie details."
+          );
+        }
       } finally {
         setDetailLoading(false);
       }
     },
-    [detailCache, language, industry, user]
+    [detailCache, language, industry, user, movies]
   );
 
   const handleOpenFromGrid = useCallback(
@@ -496,7 +546,8 @@ export default function HomePage() {
     setMovieHistoryStack([]);
     setIsLoadingGrid(true);
     try {
-      const trending = await fetchTrendingFeed("All Languages", 28);
+      const { movies: trending } =
+        await fetchTrendingFeedWithFallback("All Languages", 28);
       applyPoolWithReserve(trending, 20);
     } catch (err) {
       setErrorBanner(
@@ -681,12 +732,36 @@ export default function HomePage() {
                 </MotionReveal>
               ))}
             </div>
-          ) : (
+          ) : !errorBanner ? (
             <div className="rounded-2xl border border-white/[0.09] bg-[#111114]/80 p-10 text-center text-sm text-[#a1a1aa] backdrop-blur-md">
-              No movies matched those exact criteria. Try broadening your
-              language or region filter!
+              {targetMovie || lastQuery ? (
+                <div className="space-y-4">
+                  <p>
+                    No movies matched those exact criteria. Try broadening your
+                    language or region filter!
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleResetHome()}
+                    className="rounded-full border border-white/15 bg-white/[0.06] px-4 py-2 text-xs font-semibold text-zinc-100 transition-colors hover:bg-white/[0.12]"
+                  >
+                    Reset to Trending Now
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <p>Trending titles are temporarily unavailable.</p>
+                  <button
+                    type="button"
+                    onClick={() => void handleResetHome()}
+                    className="rounded-full border border-white/15 bg-white/[0.06] px-4 py-2 text-xs font-semibold text-zinc-100 transition-colors hover:bg-white/[0.12]"
+                  >
+                    Reload Trending Now
+                  </button>
+                </div>
+              )}
             </div>
-          )}
+          ) : null}
         </div>
       </main>
 

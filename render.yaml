@@ -11,7 +11,13 @@ services:
       - key: PORT
         value: "8000"
       - key: ALLOWED_ORIGINS
-        value: "http://localhost:3000,https://yourdomain.com,https://www.yourdomain.com"
+        value: "http://localhost:3000,http://127.0.0.1:3000,https://yourdomain.com,https://www.yourdomain.com"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: FAISS_INDEX_PATH
+        value: "/app/data/movie_index.faiss"
+      - key: MOVIE_METADATA_PATH
+        value: "/app/data/movie_metadata.json"
       - key: GROQ_API_KEY
         sync: false
       - key: TMDB_API_KEY
