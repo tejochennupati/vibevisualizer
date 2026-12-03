@@ -482,6 +482,8 @@ class VectorStoreManager:
     def _atomic_persist_unlocked(self) -> None:
         """Persist metadata JSON (and FAISS index when active) atomically (caller holds _mutex)."""
         try:
+            self._settings.index_file.parent.mkdir(parents=True, exist_ok=True)
+            self._settings.metadata_file.parent.mkdir(parents=True, exist_ok=True)
             if faiss is not None and self._index is not None:
                 idx_tmp = f"{self._settings.index_file}.tmp"
                 faiss.write_index(self._index, idx_tmp)

@@ -1,63 +1,53 @@
-# Production Deployment Guide — VibeVisualizer (1,000–10,000+ Users & Custom Domain)
+# Production Deployment Guide — VibeVisualizer (Default URLs → Custom Domain)
 
-This guide covers deploying **VibeVisualizer** with a **Vercel** Next.js frontend and a multi-worker **FastAPI + LangGraph** Linux container on **Render**, **Railway**, or **Google Cloud Run** (where `faiss-cpu` and `sentence-transformers` execute natively without Windows DLL restrictions).
-
----
-
-## 1. Backend Deployment (Render / Railway / Google Cloud Run)
-
-### Option A: Render (`render.yaml` Blueprint)
-1. Push the repository to GitHub (`main` branch).
-2. In Render Dashboard → **New +** → **Blueprint**, select `tejochennupati/vibevisualizer`.
-3. Render reads [render.yaml](render.yaml), builds [backend/Dockerfile](backend/Dockerfile) (`--workers 4`), and monitors `/api/health`.
-4. Populate the secret environment variables in Render (`GROQ_API_KEY`, `TMDB_API_KEY`, `GOOGLE_SEARCH_API_KEY`, `GOOGLE_CSE_ID`, `FIREBASE_API_KEY`, `FIREBASE_DATABASE_URL`) and set:
-   ```env
-   ALLOWED_ORIGINS=https://yourdomain.com,https://www.yourdomain.com,http://localhost:3000
-   ```
-5. (Recommended) Attach a persistent disk mounted at `/app/data` containing `movie_index.faiss` and `movie_metadata.json`, and set `FAISS_INDEX_PATH=/app/data/movie_index.faiss` and `MOVIE_METADATA_PATH=/app/data/movie_metadata.json`.
-
-### Option B: Google Cloud Run (`cloudbuild.yaml`)
-```bash
-gcloud builds submit --config cloudbuild.yaml
-```
-Configure secrets via Cloud Run **Variables & Secrets** (`2Gi` RAM, `2` vCPU, `min-instances=1` to eliminate cold starts, `concurrency=80`, `max-instances=20`).
-
-### Backend Custom Subdomain (`api.yourdomain.com`)
-1. In Render / Cloud Run custom domains, add `api.yourdomain.com`.
-2. At your DNS provider, add the **CNAME** record provided by Render/Cloud Run:
-   - **Type:** `CNAME`
-   - **Name:** `api`
-   - **Value:** `<your-service>.onrender.com` (or `ghs.googlehosted.com` for Cloud Run)
-3. Wait for automatic TLS/SSL provisioning and verify `https://api.yourdomain.com/api/health`.
+This guide covers deploying **VibeVisualizer** cleanly in two phases:
+1. **Phase 1 (Before Purchasing a Domain):** Publish directly on **Render / Cloud Run** (`*.onrender.com` / `*.run.app`) + **Vercel** (`*.vercel.app`).
+2. **Phase 2 (Once Portfolio Domain Is Ready):** Attach your custom domain with zero downtime.
 
 ---
 
-## 2. Frontend Deployment (Vercel + Custom Domain DNS)
+## Phase 1: First Publish on Default Hosting URLs (No Custom Domain Needed)
 
+### 1. Deploy Backend (`backend/`) on Render or Cloud Run
+1. Push your latest `main` branch to GitHub (`tejochennupati/vibevisualizer`).
+2. **Render (`render.yaml` Blueprint):**
+   - In Render Dashboard → **New +** → **Blueprint** → select `tejochennupati/vibevisualizer`.
+   - Set secret environment variables (`GROQ_API_KEY`, `TMDB_API_KEY`, `GOOGLE_SEARCH_API_KEY`, `GOOGLE_CSE_ID`, `FIREBASE_API_KEY`, `FIREBASE_DATABASE_URL`).
+   - Temporarily set `ALLOWED_ORIGINS=http://localhost:3000` (we will add your `.vercel.app` URL right after step 2).
+   - Verify `https://<your-service>.onrender.com/api/health` returns `{"status": "ok", ...}`.
+   *(Optional Cloud Run alternative: `gcloud builds submit --config cloudbuild.yaml`.)*
+
+### 2. Deploy Frontend (`frontend/`) on Vercel (`*.vercel.app`)
 1. In Vercel → **Add New Project** → import `tejochennupati/vibevisualizer`.
 2. Set **Root Directory** to `frontend`.
-3. Add Environment Variable:
+3. Add **Environment Variable** *(must be set before build, since `NEXT_PUBLIC_*` is inlined at build time)*:
    ```env
-   NEXT_PUBLIC_API_URL=https://api.yourdomain.com
+   NEXT_PUBLIC_API_URL=https://<your-service>.onrender.com
    ```
-4. Deploy and open **Project Settings → Domains** to attach `yourdomain.com` and `www.yourdomain.com`.
-5. Configure DNS records at your domain registrar:
-   - **Apex domain (`yourdomain.com`):** `A` record `@` → `76.76.21.21`
-   - **Subdomain (`www.yourdomain.com`):** `CNAME` record `www` → `cname.vercel-dns.com`
-6. Vercel automatically issues Let's Encrypt SSL certificates and redirects `www` ↔ apex.
+4. Click **Deploy** and note your live Vercel URL (`https://<your-project>.vercel.app`).
+
+### 3. Connect CORS + Firebase Authorized Domains for `*.vercel.app`
+1. In Render / Cloud Run → **Environment Variables**, update `ALLOWED_ORIGINS` (keep comma-separated, no trailing slashes):
+   ```env
+   ALLOWED_ORIGINS=https://<your-project>.vercel.app,http://localhost:3000
+   ```
+   *(Optional: also set `CORS_ORIGIN_REGEX=^https://<your-project>(-[a-z0-9-]+)?\.vercel\.app$` so Vercel git preview URLs work automatically.)*
+2. In **Firebase Console → Authentication → Settings → Authorized domains**, add `<your-project>.vercel.app` (and keep `localhost`).
+3. Verify login/signup, **Trending Now**, `"RRR"` / `"KGF"` title search, Vibe search, trailers, and **Vibe Memory** end-to-end on `https://<your-project>.vercel.app`.
 
 ---
 
-## 3. Firebase Console Checklist (Auth + Realtime Database)
+## Phase 2: Switch to Your Custom Portfolio Domain Later
 
-### A. Authorized Domains (Required for Production Login/Signup)
-In **Firebase Console → Authentication → Settings → Authorized domains**, add:
-- `localhost`
-- `yourdomain.com`
-- `www.yourdomain.com`
-- Your Vercel preview domain (`*.vercel.app`)
+1. **Vercel Custom Domain:** In **Vercel → Project Settings → Domains**, attach `yourdomain.com` and `www.yourdomain.com` (using DNS `A @ -> 76.76.21.21` and `CNAME www -> cname.vercel-dns.com`).
+2. *(Optional)* **Backend Subdomain:** Attach `api.yourdomain.com` in Render / Cloud Run, point CNAME `api` to `<your-service>.onrender.com`, update `NEXT_PUBLIC_API_URL=https://api.yourdomain.com` in Vercel, and **Redeploy** the Vercel frontend so the new build uses `https://api.yourdomain.com`.
+3. **Update Backend CORS (`ALLOWED_ORIGINS`):** Add your portfolio domains alongside your `.vercel.app` URL:
+   ```env
+   ALLOWED_ORIGINS=https://yourdomain.com,https://www.yourdomain.com,https://<your-project>.vercel.app,http://localhost:3000
+   ```
+4. **Update Firebase Authorized Domains:** In **Firebase Console → Authentication → Settings → Authorized domains**, add `yourdomain.com` and `www.yourdomain.com`.
 
-### B. Realtime Database Security Rules (`/users/{localId}/...`)
+### Firebase Realtime Database Security Rules (`/users/{localId}/...`)
 In **Firebase Console → Realtime Database → Rules**, ensure each authenticated user can read and write only their own UID subtree:
 ```json
 {
@@ -74,10 +64,10 @@ In **Firebase Console → Realtime Database → Rules**, ensure each authenticat
 
 ---
 
-## 4. Concurrency & Caching Summary
+## Concurrency & Caching Summary
 - **Shared `httpx.AsyncClient`:** `max_connections=200`, `max_keepalive_connections=50`.
 - **In-memory `cachetools.TTLCache`:**
-  - `/api/trending`: `1 hour` (`3600s`)
+  - `/api/trending`: `5 minutes` (`300s` curated pool cache with per-request rotation)
   - `/api/movie/{id}` & YouTube trailers: `24 hours` (`86400s`)
   - `/api/discover` identical queries: `15 minutes` (`900s`)
 - **Multi-worker Uvicorn:** `4` worker processes (`--workers 4`) with `asyncio.to_thread` offloading CPU vector inference.

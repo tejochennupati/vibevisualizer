@@ -14,6 +14,8 @@ services:
         value: "http://localhost:3000,http://127.0.0.1:3000,https://yourdomain.com,https://www.yourdomain.com"
       - key: CORS_ORIGINS
         sync: false
+      - key: CORS_ORIGIN_REGEX
+        sync: false
       - key: FAISS_INDEX_PATH
         value: "/app/data/movie_index.faiss"
       - key: MOVIE_METADATA_PATH

@@ -15,7 +15,7 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 
@@ -98,6 +98,9 @@ class Settings:
             ).split(",")
             if origin.strip()
         ]
+    )
+    cors_origin_regex: Optional[str] = field(
+        default_factory=lambda: os.getenv("CORS_ORIGIN_REGEX", "").strip() or None
     )
 
 
