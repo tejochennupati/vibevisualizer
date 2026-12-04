@@ -24,6 +24,7 @@ import {
   removeUserFavorite,
   saveUserFavorite,
   updateUserPreference,
+  warmUpBackend,
 } from "../lib/api";
 import { curateMovieFeed } from "../lib/curate";
 import {
@@ -204,10 +205,13 @@ export default function HomePage() {
       }
 
       try {
-        const { movies: trending } =
+        const { movies: trending, isFallback } =
           await fetchTrendingFeedWithFallback("All Languages", 28);
         if (!cancelled) {
           applyPoolWithReserve(trending, 20);
+          if (isFallback) {
+            void warmUpBackend();
+          }
         }
       } catch (err) {
         if (!cancelled) {
@@ -348,7 +352,7 @@ export default function HomePage() {
               vibe_preference: memory.vibe_preference,
               limit: 28,
             },
-            { signal: controller.signal, timeoutMs: 35000, user }
+            { signal: controller.signal, timeoutMs: 55000, user }
           ),
           addUserHistory(user, activeQuery, activeMode)
             .then((updated) => setMemory(updated))

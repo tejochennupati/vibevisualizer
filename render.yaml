@@ -4,7 +4,7 @@ services:
     runtime: docker
     rootDir: backend
     dockerfilePath: ./Dockerfile
-    plan: standard
+    plan: free
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
@@ -12,12 +12,14 @@ services:
         value: "8000"
       - key: WEB_CONCURRENCY
         value: "1"
+      - key: ENABLE_LOCAL_EMBEDDINGS
+        value: "false"
       - key: ALLOWED_ORIGINS
-        value: "http://localhost:3000,http://127.0.0.1:3000,https://yourdomain.com,https://www.yourdomain.com"
+        value: "https://vibevisualizer-psi.vercel.app,http://localhost:3000,http://127.0.0.1:3000"
       - key: CORS_ORIGINS
         sync: false
       - key: CORS_ORIGIN_REGEX
-        sync: false
+        value: "^https://vibevisualizer(-[a-z0-9-]+)?\\.vercel\\.app$"
       - key: FAISS_INDEX_PATH
         value: "/app/data/movie_index.faiss"
       - key: MOVIE_METADATA_PATH

@@ -22,22 +22,10 @@ from .tools import (
 
 logger = logging.getLogger(__name__)
 
-try:
-    import faiss  # type: ignore
-except (ImportError, OSError) as exc:
-    faiss = None  # type: ignore
-    logger.warning("FAISS unavailable (%s). Using NumPy/lexical fallback.", exc)
-
-try:
-    import torch
-    from sentence_transformers import SentenceTransformer
-except (ImportError, OSError) as exc:
-    torch = None  # type: ignore
-    SentenceTransformer = None  # type: ignore
-    logger.warning(
-        "SentenceTransformer unavailable (%s). Using lexical fallback.",
-        exc,
-    )
+# Loaded lazily ONLY when ENABLE_LOCAL_EMBEDDINGS=true so 512MB free-tier hosts stay fast and lean.
+faiss: Any = None
+torch: Any = None
+SentenceTransformer: Any = None
 
 
 def _has_valid_poster(movie: dict[str, Any]) -> bool:
@@ -74,15 +62,17 @@ class VectorStoreManager:
         self._unavailable_reason: Optional[str] = None
         self._model: Any = None
         self._model_attempted: bool = False
-        self._embeddings_disabled: bool = os.getenv(
-            "DISABLE_LOCAL_EMBEDDINGS", ""
+        self._enable_local_embeddings: bool = os.getenv(
+            "ENABLE_LOCAL_EMBEDDINGS", "false"
         ).strip().lower() in ("1", "true", "yes")
         self._index: Any = None
         self._numpy_matrix: Optional[np.ndarray] = None
         self._numpy_movies: list[dict[str, Any]] = []
 
         self._index, self._metadata = self._load_assets(
-            settings.index_file, settings.metadata_file
+            settings.index_file,
+            settings.metadata_file,
+            load_faiss=self._enable_local_embeddings,
         )
         self._known_ids: set[str] = {
             str(m["id"])
@@ -90,32 +80,48 @@ class VectorStoreManager:
             if isinstance(m, dict) and "id" in m
         }
 
-        if self._embeddings_disabled:
+        if not self._enable_local_embeddings:
             self._unavailable_reason = (
-                "Local embeddings disabled via DISABLE_LOCAL_EMBEDDINGS; running lexical catalog search."
-            )
-        elif torch is None or SentenceTransformer is None:
-            self._unavailable_reason = (
-                "SentenceTransformer unavailable on host; using lexical catalog search."
-            )
-        elif faiss is None:
-            self._unavailable_reason = (
-                "FAISS native DLL blocked on host; NumPy semantic search will initialize on demand."
+                "Lightweight fast mode active (ENABLE_LOCAL_EMBEDDINGS=false); using TMDB + Groq + lexical catalog search."
             )
 
+    @property
+    def local_embeddings_enabled(self) -> bool:
+        return self._enable_local_embeddings
+
     def _ensure_model(self) -> Any:
-        """Lazy-load SentenceTransformer once on demand to keep startup fast and under 512MB RAM."""
-        if self._model is not None or self._model_attempted:
+        """Opt-in lazy loader for SentenceTransformer + FAISS (only when ENABLE_LOCAL_EMBEDDINGS=true)."""
+        global faiss, torch, SentenceTransformer
+        if not self._enable_local_embeddings or self._model is not None or self._model_attempted:
             return self._model
         with self._model_lock:
-            if self._model is not None or self._model_attempted:
+            if not self._enable_local_embeddings or self._model is not None or self._model_attempted:
                 return self._model
             self._model_attempted = True
-            if self._embeddings_disabled or torch is None or SentenceTransformer is None:
-                return None
             try:
+                if torch is None or SentenceTransformer is None:
+                    import torch as _torch
+                    from sentence_transformers import SentenceTransformer as _ST
+
+                    torch = _torch
+                    SentenceTransformer = _ST
+                if faiss is None:
+                    try:
+                        import faiss as _faiss  # type: ignore
+
+                        faiss = _faiss
+                    except (ImportError, OSError):
+                        faiss = None
                 torch.set_num_threads(1)
                 self._model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
+                if faiss is not None and self._index is None:
+                    if self._settings.index_file.exists():
+                        try:
+                            self._index = faiss.read_index(str(self._settings.index_file))
+                        except Exception:
+                            self._index = faiss.IndexFlatL2(384)
+                    else:
+                        self._index = faiss.IndexFlatL2(384)
                 if (faiss is None or self._index is None or self._index.ntotal == 0) and self._metadata:
                     self._build_numpy_fallback_index()
             except Exception as exc:
@@ -125,10 +131,10 @@ class VectorStoreManager:
 
     @property
     def is_vector_ready(self) -> bool:
-        if self._embeddings_disabled or torch is None or SentenceTransformer is None:
+        if not self._enable_local_embeddings:
             return False
         if not self._model_attempted:
-            return (self._index is not None and faiss is not None) or bool(self._metadata)
+            return bool(self._metadata) or self._settings.index_file.exists()
         return self._model is not None and (
             (self._index is not None and faiss is not None)
             or self._numpy_matrix is not None
@@ -137,11 +143,9 @@ class VectorStoreManager:
     @property
     def is_faiss_active(self) -> bool:
         return (
-            not self._embeddings_disabled
-            and torch is not None
-            and SentenceTransformer is not None
-            and self._index is not None
+            self._enable_local_embeddings
             and faiss is not None
+            and self._index is not None
             and (self._model is not None or not self._model_attempted)
         )
 
@@ -151,7 +155,9 @@ class VectorStoreManager:
 
     @staticmethod
     def _load_assets(
-        index_path: Path, metadata_path: Path
+        index_path: Path,
+        metadata_path: Path,
+        load_faiss: bool = False,
     ) -> tuple[Any, dict[str, dict[str, Any]]]:
         metadata: dict[str, dict[str, Any]] = {}
         if metadata_path.exists():
@@ -164,7 +170,7 @@ class VectorStoreManager:
                 metadata = {}
 
         index: Any = None
-        if faiss is not None:
+        if load_faiss and faiss is not None:
             if index_path.exists():
                 try:
                     index = faiss.read_index(str(index_path))
@@ -310,13 +316,13 @@ class VectorStoreManager:
         return unique[:limit]
 
     def _lexical_fallback_search(self, vibe_prompt: str, k: int) -> list[dict[str, Any]]:
-        """Token-overlap fallback over movie_metadata.json when embeddings are unavailable."""
-        tokens = {t for t in re.findall(r"[a-z0-9]{3,}", vibe_prompt.lower())}
+        """Fast keyword/genre/title fallback over movie_metadata.json when local embeddings are off."""
+        tokens = [t for t in re.findall(r"[a-z0-9]{2,}", vibe_prompt.lower()) if t not in {"the", "and", "with", "for", "like", "movie", "film", "movies"}]
         with self._mutex:
             items = list(self._metadata.values())
 
         seen_ids: set[int] = set()
-        scored: list[tuple[int, float, dict[str, Any]]] = []
+        scored: list[tuple[float, float, float, dict[str, Any]]] = []
         for m in items:
             if not isinstance(m, dict) or not m.get("id") or not _has_valid_poster(m):
                 continue
@@ -324,15 +330,24 @@ class VectorStoreManager:
             if m_id in seen_ids:
                 continue
             seen_ids.add(m_id)
-            haystack = f"{m.get('title', '')} {m.get('genres', '')} {m.get('overview', '')}".lower()
-            hits = sum(1 for tok in tokens if tok in haystack)
-            if hits > 0:
-                scored.append((hits, float(m.get("popularity") or 0.0), m))
+            title_l = str(m.get("title") or "").lower()
+            genres_l = str(m.get("genres") or "").lower()
+            overview_l = str(m.get("overview") or "").lower()
+            score = 0.0
+            for tok in tokens:
+                if tok in title_l:
+                    score += 3.0
+                if tok in genres_l:
+                    score += 2.0
+                if tok in overview_l:
+                    score += 1.0
+            if score > 0:
+                scored.append((score, float(m.get("rating") or 0.0), float(m.get("popularity") or 0.0), m))
 
-        scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
         results: list[dict[str, Any]] = []
-        for hits, _, m in scored[:k]:
-            dist = max(0.45, 0.90 - min(hits, 5) * 0.08)
+        for score, _, _, m in scored[:k]:
+            dist = max(0.28, 0.84 - min(score, 8.0) * 0.07)
             m_copy = dict(m)
             m_copy["match_score"] = self.distance_to_match_score(dist)
             results.append({"movie": m_copy, "distance": dist})
@@ -415,10 +430,26 @@ class VectorStoreManager:
 
         model = self._ensure_model()
         if model is None:
-            return [
-                {"movie": {**dict(movie), "match_score": 78}, "distance": 0.65}
-                for movie in live_movies
-            ]
+            tokens = [t for t in re.findall(r"[a-z0-9]{2,}", vibe_prompt.lower()) if t not in {"the", "and", "with", "for", "like", "movie", "film", "movies"}]
+            lexical_scored: list[dict[str, Any]] = []
+            for movie in live_movies:
+                title_l = str(movie.get("title") or "").lower()
+                genres_l = str(movie.get("genres") or "").lower()
+                overview_l = str(movie.get("overview") or "").lower()
+                hits = sum(
+                    (3.0 if tok in title_l else 0.0)
+                    + (2.0 if tok in genres_l else 0.0)
+                    + (1.0 if tok in overview_l else 0.0)
+                    for tok in tokens
+                )
+                dist = max(0.32, 0.72 - min(hits, 6.0) * 0.06)
+                lexical_scored.append(
+                    {
+                        "movie": {**dict(movie), "match_score": self.distance_to_match_score(dist)},
+                        "distance": dist,
+                    }
+                )
+            return lexical_scored
 
         docs = [
             f"{m.get('title', '')} {m.get('genres', '')} {m.get('overview', '')}".strip()
@@ -478,7 +509,7 @@ class VectorStoreManager:
             for i, (m_id_str, clean_obj, _) in enumerate(to_add):
                 if m_id_str in self._known_ids:
                     continue
-                if self.is_faiss_active and vecs is not None:
+                if self.is_faiss_active and vecs is not None and self._index is not None:
                     new_idx = self._index.ntotal
                     self._index.add(vecs[i : i + 1])
                     self._metadata[str(new_idx)] = clean_obj

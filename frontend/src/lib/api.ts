@@ -79,10 +79,17 @@ async function fetchApi(
       }
 
       try {
-        return await fetch(`${base}${path}`, {
+        const res = await fetch(`${base}${path}`, {
           ...init,
           signal: controller.signal,
         });
+        if (
+          (res.status === 502 || res.status === 503 || res.status === 504) &&
+          attempt < retries
+        ) {
+          continue;
+        }
+        return res;
       } catch (err) {
         if (externalSignal?.aborted) {
           throw err;
@@ -104,11 +111,23 @@ async function fetchApi(
     }
 
     if (attempt < retries) {
-      await new Promise((resolve) => setTimeout(resolve, 350));
+      await new Promise((resolve) => setTimeout(resolve, 1200));
     }
   }
 
   throw new BackendConnectionError();
+}
+
+export async function warmUpBackend(): Promise<void> {
+  try {
+    await fetchApi(
+      "/api/health",
+      { cache: "no-store" },
+      { timeoutMs: 45000, retries: 1 }
+    );
+  } catch {
+    // non-blocking background warmup
+  }
 }
 
 async function parseError(res: Response): Promise<string> {
@@ -304,8 +323,8 @@ export async function discoverMovies(
       signal: options?.signal,
     },
     {
-      timeoutMs: options?.timeoutMs ?? 25000,
-      retries: 0,
+      timeoutMs: options?.timeoutMs ?? 55000,
+      retries: 1,
       timeoutMessage: "Discovery search timed out. Please try again.",
     }
   );

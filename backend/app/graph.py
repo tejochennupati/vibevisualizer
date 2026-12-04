@@ -154,7 +154,7 @@ def build_discover_graph(
         )
         hint_part = f" | Context: {context_hint}" if context_hint else ""
         user_p = f'Target movie: "{raw_title}"{hint_part} | Language filter: {language} | Region filter: {industry}'
-        for model_name in ("qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+        for model_name in ("qwen/qwen3.8-27b", "openai/gpt-oss-120b"):
             try:
                 resp = await groq_client.chat.completions.create(
                     model=model_name,
@@ -164,7 +164,7 @@ def build_discover_graph(
                     ],
                     temperature=0.2,
                     max_tokens=_groq_max_tokens(model_name, qwen_cap=640, oss_cap=1400),
-                    timeout=8.0,
+                    timeout=5.0,
                     response_format={"type": "json_object"},
                     **_groq_reasoning_kwargs(model_name),
                 )
@@ -614,7 +614,11 @@ def build_discover_graph(
         )
         filtered = filter_candidates_by_filters(deduped, language, industry)
 
-        if state["mode"] == "title" and (len(tmdb_recs) >= 4 or len(seed_candidates) >= 10):
+        if state["mode"] == "title" and (
+            len(tmdb_recs) >= 4
+            or len(seed_candidates) >= 8
+            or (matched_movies and len(deduped) >= 12)
+        ):
             best_distance = min(best_distance, 0.25)
 
         steps.append(
@@ -652,6 +656,9 @@ def build_discover_graph(
         filtered = filter_candidates_by_filters(candidates, state["language"], state["industry"])
 
         if (tmdb_service.is_offline or tmdb_service.last_error == "network_unavailable") and len(candidates) >= 8:
+            return "reasoning"
+
+        if not vector_store.local_embeddings_enabled and len(candidates) >= 10 and len(filtered) >= 4:
             return "reasoning"
 
         if retry_count < 1 and (
@@ -815,7 +822,6 @@ def build_discover_graph(
         models_to_try = (
             "qwen/qwen3.8-27b",
             "openai/gpt-oss-120b",
-            "openai/gpt-oss-20b",
         )
 
         for model_name in models_to_try:
@@ -831,7 +837,7 @@ def build_discover_graph(
                         tool_choice="auto",
                         temperature=0.25,
                         max_tokens=req_max_tok,
-                        timeout=8.0,
+                        timeout=5.0,
                         **reasoning_kw,
                     )
                 else:
@@ -840,7 +846,7 @@ def build_discover_graph(
                         messages=attempt_messages,
                         temperature=0.25,
                         max_tokens=req_max_tok,
-                        timeout=8.0,
+                        timeout=5.0,
                         response_format={"type": "json_object"},
                         **reasoning_kw,
                     )
