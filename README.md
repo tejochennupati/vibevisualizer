@@ -59,7 +59,7 @@ docker compose up --build
 
 ## ☁️ Production Deployment Checklist
 - **Backend (Render / Google Cloud Run):**
-  - Build from `backend/Dockerfile` (`uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 4`).
+  - Build from `backend/Dockerfile` (`uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-1}`).
   - Configure all secret environment variables (`GROQ_API_KEY`, `TMDB_API_KEY`, `GOOGLE_SEARCH_API_KEY`, `GOOGLE_CSE_ID`, `FIREBASE_API_KEY`, `FIREBASE_DATABASE_URL`) directly in your hosting dashboard.
   - Mount persistent storage or bundle `movie_index.faiss` & `movie_metadata.json`, and set `FAISS_INDEX_PATH` / `MOVIE_METADATA_PATH` + `ALLOWED_ORIGINS` (or `CORS_ORIGINS`) to your deployed frontend domain.
 - **Frontend (Vercel):**

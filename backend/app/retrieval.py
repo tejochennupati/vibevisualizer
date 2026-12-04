@@ -70,23 +70,16 @@ class VectorStoreManager:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._mutex = threading.Lock()
+        self._model_lock = threading.Lock()
         self._unavailable_reason: Optional[str] = None
         self._model: Any = None
+        self._model_attempted: bool = False
+        self._embeddings_disabled: bool = os.getenv(
+            "DISABLE_LOCAL_EMBEDDINGS", ""
+        ).strip().lower() in ("1", "true", "yes")
         self._index: Any = None
         self._numpy_matrix: Optional[np.ndarray] = None
         self._numpy_movies: list[dict[str, Any]] = []
-
-        if torch is not None and SentenceTransformer is not None:
-            try:
-                torch.set_num_threads(2)
-                self._model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
-            except Exception as exc:
-                self._unavailable_reason = f"Embedding model init failed: {exc}"
-                logger.warning(self._unavailable_reason)
-        else:
-            self._unavailable_reason = (
-                "SentenceTransformer unavailable on host; using lexical catalog search."
-            )
 
         self._index, self._metadata = self._load_assets(
             settings.index_file, settings.metadata_file
@@ -97,22 +90,45 @@ class VectorStoreManager:
             if isinstance(m, dict) and "id" in m
         }
 
-        if faiss is None:
-            if self._model is not None:
-                self._unavailable_reason = (
-                    "FAISS native DLL blocked on host; running in-memory NumPy semantic vector search."
-                )
-                self._build_numpy_fallback_index()
-            else:
-                self._unavailable_reason = (
-                    "FAISS & SentenceTransformer blocked on host; running lexical catalog search."
-                )
-        elif self._index is None or self._index.ntotal == 0:
-            if self._model is not None and self._metadata:
-                self._build_numpy_fallback_index()
+        if self._embeddings_disabled:
+            self._unavailable_reason = (
+                "Local embeddings disabled via DISABLE_LOCAL_EMBEDDINGS; running lexical catalog search."
+            )
+        elif torch is None or SentenceTransformer is None:
+            self._unavailable_reason = (
+                "SentenceTransformer unavailable on host; using lexical catalog search."
+            )
+        elif faiss is None:
+            self._unavailable_reason = (
+                "FAISS native DLL blocked on host; NumPy semantic search will initialize on demand."
+            )
+
+    def _ensure_model(self) -> Any:
+        """Lazy-load SentenceTransformer once on demand to keep startup fast and under 512MB RAM."""
+        if self._model is not None or self._model_attempted:
+            return self._model
+        with self._model_lock:
+            if self._model is not None or self._model_attempted:
+                return self._model
+            self._model_attempted = True
+            if self._embeddings_disabled or torch is None or SentenceTransformer is None:
+                return None
+            try:
+                torch.set_num_threads(1)
+                self._model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
+                if (faiss is None or self._index is None or self._index.ntotal == 0) and self._metadata:
+                    self._build_numpy_fallback_index()
+            except Exception as exc:
+                self._unavailable_reason = f"Embedding model init failed: {exc}"
+                logger.warning(self._unavailable_reason)
+            return self._model
 
     @property
     def is_vector_ready(self) -> bool:
+        if self._embeddings_disabled or torch is None or SentenceTransformer is None:
+            return False
+        if not self._model_attempted:
+            return (self._index is not None and faiss is not None) or bool(self._metadata)
         return self._model is not None and (
             (self._index is not None and faiss is not None)
             or self._numpy_matrix is not None
@@ -120,7 +136,14 @@ class VectorStoreManager:
 
     @property
     def is_faiss_active(self) -> bool:
-        return self._model is not None and self._index is not None and faiss is not None
+        return (
+            not self._embeddings_disabled
+            and torch is not None
+            and SentenceTransformer is not None
+            and self._index is not None
+            and faiss is not None
+            and (self._model is not None or not self._model_attempted)
+        )
 
     @property
     def unavailable_reason(self) -> Optional[str]:
@@ -317,11 +340,12 @@ class VectorStoreManager:
 
     def query_local(self, vibe_prompt: str, k: int = 20) -> list[dict[str, Any]]:
         """Query local FAISS index (or NumPy semantic / lexical fallback)."""
-        if self._model is None:
+        model = self._ensure_model()
+        if model is None:
             return self._lexical_fallback_search(vibe_prompt, k)
 
         q_vec = _l2_normalize_rows(
-            np.asarray(self._model.encode([vibe_prompt], convert_to_numpy=True), dtype="float32")
+            np.asarray(model.encode([vibe_prompt], convert_to_numpy=True), dtype="float32")
         )
 
         if self.is_faiss_active:
@@ -389,7 +413,8 @@ class VectorStoreManager:
         if not live_movies:
             return []
 
-        if self._model is None:
+        model = self._ensure_model()
+        if model is None:
             return [
                 {"movie": {**dict(movie), "match_score": 78}, "distance": 0.65}
                 for movie in live_movies
@@ -400,7 +425,7 @@ class VectorStoreManager:
             for m in live_movies
         ]
         vecs = _l2_normalize_rows(
-            np.asarray(self._model.encode([vibe_prompt] + docs, convert_to_numpy=True), dtype="float32")
+            np.asarray(model.encode([vibe_prompt] + docs, convert_to_numpy=True), dtype="float32")
         )
 
         q_vec = vecs[0]
@@ -436,10 +461,11 @@ class VectorStoreManager:
             return 0
 
         vecs: Optional[np.ndarray] = None
-        if self._model is not None:
+        model = self._ensure_model()
+        if model is not None:
             docs = [item[2] for item in to_add]
             vecs = _l2_normalize_rows(
-                np.asarray(self._model.encode(docs, convert_to_numpy=True), dtype="float32")
+                np.asarray(model.encode(docs, convert_to_numpy=True), dtype="float32")
             )
 
         added_count = 0

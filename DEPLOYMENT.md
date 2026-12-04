@@ -70,5 +70,5 @@ In **Firebase Console → Realtime Database → Rules**, ensure each authenticat
   - `/api/trending`: `5 minutes` (`300s` curated pool cache with per-request rotation)
   - `/api/movie/{id}` & YouTube trailers: `24 hours` (`86400s`)
   - `/api/discover` identical queries: `15 minutes` (`900s`)
-- **Multi-worker Uvicorn:** `4` worker processes (`--workers 4`) with `asyncio.to_thread` offloading CPU vector inference.
+- **Configurable Uvicorn Workers:** Defaults to `WEB_CONCURRENCY=1` for 512MB containers (lazy-loading CPU-only embeddings once), scalable via `WEB_CONCURRENCY` on multi-vCPU instances.
 

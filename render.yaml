@@ -10,6 +10,8 @@ services:
     envVars:
       - key: PORT
         value: "8000"
+      - key: WEB_CONCURRENCY
+        value: "1"
       - key: ALLOWED_ORIGINS
         value: "http://localhost:3000,http://127.0.0.1:3000,https://yourdomain.com,https://www.yourdomain.com"
       - key: CORS_ORIGINS
