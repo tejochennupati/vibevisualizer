@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 import random
 import re
 import threading
@@ -123,12 +124,22 @@ async def lifespan(app: FastAPI):
         await http_client.aclose()
 
 
-app = FastAPI(
-    title="VibeVisualizer API",
-    version="2.1.0",
-    description="High-concurrency FastAPI + LangGraph AI Cinema Discovery Backend",
-    lifespan=lifespan,
-)
+_app_kwargs: dict[str, Any] = {
+    "title": "VibeVisualizer API",
+    "version": "2.1.0",
+    "description": "High-concurrency FastAPI + LangGraph AI Cinema Discovery Backend",
+    "lifespan": lifespan,
+}
+# Prevent FastAPI >= 0.160 native telemetry from invoking incompatible OTel _logs.get_logger signatures on Render
+if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+    _app_kwargs["telemetry"] = {
+        "tracing": False,
+        "metrics": False,
+        "logs": False,
+        "operation_spans": False,
+    }
+
+app = FastAPI(**_app_kwargs)
 
 app.add_middleware(
     CORSMiddleware,
